@@ -7,10 +7,15 @@ data:
   test_size: 0.25
   mode: "crop"           # "crop" (one detection per sample) or "trajectory" (one track per sample)
   min_length: 5          # only used in trajectory mode
-  val_tracks:                           # manual validation split (overrides test_size/seed)
-    late_endosome: [1, 4, 6, 8, 11, 14, 17]
-    golgi: [20, 24]
-    postgolgitoendosome: [28, 29, 34, 35]
+  max_crops_per_traj: 30  # max crops sampled per trajectory per epoch (null = no limit)
+  test_tracks:                          # held-out test set (excluded from both train and val)
+    late_endosome: [17]
+    golgi: [23]
+    postgolgitoendosome: [33]
+  val_tracks:
+    late_endosome:       [12]
+    golgi:               [24]
+    postgolgitoendosome: [25, 35]
 
 model:
   channels: [16, 32]   # conv block output channels (one block per entry)
@@ -21,7 +26,7 @@ training:
   lr: 1.0e-3
   weight_decay: 1.0e-4
   batch_size: 32
-  num_epochs: 50
+  num_epochs: 60
   weighted_loss: true
   patience: 10
   min_delta: 1.0e-4

@@ -6,23 +6,29 @@ data:
   path: "data/cytoplasmic/tracks.csv"
   frame_rate: 10
   test_size: 0.25
-  mode: "graph"                           # "graph" (trajectories only) or "video" (trajectories + ROCS crops)
-  video_path: "data/cytoplasmic/video_crops/video_crops_20.npz"  # only used when mode: video; produced by scripts/build_video_dataset.py --crop-size 24 --frame-rate 10
+  mode: "video"                           # "graph" (trajectories only) | "video" (live CNN+GNN) | "cnn_embed" (pre-trained CNN embeddings as graph nodes)
+  video_path: "data/cytoplasmic/video_crops/video_crops_20.npz"  # required for mode: video or cnn_embed
+  test_tracks:                          # held-out test set (excluded from both train and val)
+    late_endosome: [17]
+    golgi: [23]
+    postgolgitoendosome: [33]
   val_tracks:                           # manual validation split (overrides test_size/seed)
-    late_endosome: [1, 4, 6, 8, 11, 14, 17]
+    late_endosome: [1, 3, 5, 8, 11, 14]
     golgi: [20, 24]
     postgolgitoendosome: [28, 29, 34, 35]
 
 graph:
-  node_features: "velocity"             # "velocity" (vx,vy nodes) or "position" (x,y nodes)
+  node_features: "velocity"             # "velocity" (vx,vy nodes) or "position" (x,y nodes); ignored when mode: cnn_embed
   max_frame_gap: 3
   Dt_range: [40, 120]
+  cnn_embed:                            # only used when data.mode: cnn_embed
+    checkpoint: "runs/cnn/YYYYMMDD_HHMMSS/epoch=N-step=N.ckpt"
 
 model:
   encoder_dimension: 96
   num_blocks: 4
   num_classes: 3
-  cnn:                                     # only used when mode: video
+  cnn:                                     # only used when mode: video (live CNN fusion)
     channels: [12, 24, 48]                  # output channels per conv block (depth = len(channels))
     kernel_size: 3                         # conv kernel size for all layers
     fusion: "add"                          # "add" (element-wise) | "cat" (concat + projection)
