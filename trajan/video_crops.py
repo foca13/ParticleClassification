@@ -25,8 +25,9 @@ import tifffile
 
 from trajan.data import TracksDataFrame, parse_particle_tree
 
-_SPACING = 0.065   # default µm / pixel (matches SPT viewer constant)
-_CROP_SIZE = 20    # output crop side length in pixels
+_SPACING = 0.065           # default µm / pixel (matches SPT viewer constant)
+_CROP_SIZE = 20            # output crop side length in pixels
+_PHYSICAL_CROP_SIZE = 0.72 # target physical crop size in µm (= 20 px × 0.036 µm/px)
 
 CLASS_TO_TYPE: dict[str, str] = {
     "WAVE7mCherry_late_endosome": "late_endosome",
@@ -103,6 +104,15 @@ def _find_recording_dirs(class_dir: pathlib.Path) -> list[pathlib.Path]:
     return dirs
 
 
+def _resize_crop(crop: np.ndarray, output_size: int) -> np.ndarray:
+    """Resize a 2-D crop to output_size × output_size with bilinear interpolation."""
+    if crop.shape[0] == output_size and crop.shape[1] == output_size:
+        return crop
+    from scipy.ndimage import zoom
+    scale = output_size / crop.shape[0]
+    return zoom(crop, scale, order=1).astype(np.float32)
+
+
 def _extract_crop(
     frame: np.ndarray,
     py: int,
@@ -141,10 +151,95 @@ def _extract_crop(
 # Public API
 # ---------------------------------------------------------------------------
 
+def build_tracks_dataset(
+    base_dir: pathlib.Path,
+    exclude_dirs: Optional[list] = None,
+    frame_rate: Optional[float] = None,
+    verbose: bool = True,
+) -> TracksDataFrame:
+    """Build a tracks-only dataset from XML files (no TIF required).
+
+    Walks ``base_dir`` and parses every ``Tracks.xml`` found. Recordings in
+    ``exclude_dirs`` (matched by directory name) are silently skipped and do
+    NOT consume a set ID, so the remaining set IDs are contiguous.
+
+    Parameters
+    ----------
+    base_dir : pathlib.Path
+    exclude_dirs : list[str], optional
+        Recording directory *names* to skip (e.g. ``["13"]``).
+    frame_rate : float, optional
+    verbose : bool
+
+    Returns
+    -------
+    TracksDataFrame
+        Columns: x, y, frame, label, set, type.
+    """
+    exclude_set = set(exclude_dirs or [])
+    rows: list[dict] = []
+    set_id = 0
+
+    for class_dir_name, particle_type in CLASS_TO_TYPE.items():
+        class_dir = base_dir / class_dir_name
+        if not class_dir.is_dir():
+            if verbose:
+                print(f"[warn] class directory not found: {class_dir}")
+            continue
+
+        if verbose:
+            print(f"\n{class_dir_name}  ({particle_type})")
+
+        for rec_dir in _find_recording_dirs(class_dir):
+            rel = rec_dir.relative_to(base_dir)
+
+            if rec_dir.name in exclude_set:
+                if verbose:
+                    print(f"  skip {rel}: excluded")
+                continue
+
+            xml_path = _find_xml(rec_dir)
+            if xml_path is None:
+                if verbose:
+                    print(f"  skip {rel}: no XML")
+                continue
+
+            try:
+                particles = parse_particle_tree(ET.parse(xml_path))
+            except Exception as exc:
+                if verbose:
+                    print(f"  error parsing XML {rel}: {exc}")
+                continue
+
+            n_dets = 0
+            for label_idx, particle in enumerate(particles):
+                for t, x, y in particle:
+                    rows.append({
+                        "x": x,
+                        "y": y,
+                        "frame": int(t),
+                        "label": label_idx,
+                        "set": set_id,
+                        "type": particle_type,
+                    })
+                    n_dets += 1
+
+            if verbose:
+                print(
+                    f"  {str(rel):<50s}  set={set_id:3d}"
+                    f"  particles={len(particles):4d}  detections={n_dets:5d}"
+                )
+            set_id += 1
+
+    return TracksDataFrame(rows, frame_rate=frame_rate)
+
+
 def build_video_crops_dataset(
     base_dir: pathlib.Path,
     crop_size: int = _CROP_SIZE,
+    physical_crop_size: float = _PHYSICAL_CROP_SIZE,
     frame_rate: Optional[float] = None,
+    exclude_dirs: Optional[list] = None,
     verbose: bool = True,
 ) -> tuple[TracksDataFrame, np.ndarray]:
     """Build a track + video-crop dataset from all cytoplasmic recordings.
@@ -154,12 +249,22 @@ def build_video_crops_dataset(
     frames needed (one at a time) rather than loading the full video. Crops
     are extracted from channel 0 (ROCS) using C-major page indexing.
 
+    Crops are extracted at a physically-consistent size (``physical_crop_size``
+    µm, rounded to the nearest integer number of pixels using the per-recording
+    pixel spacing from TIF metadata) and then resized to ``crop_size × crop_size``.
+    This ensures that crops from recordings with different pixel spacings cover
+    the same physical area.
+
     Parameters
     ----------
     base_dir : pathlib.Path
         Root directory containing the three class sub-directories.
     crop_size : int
-        Side length of each square crop in pixels. Default 24 → 24×24 crops.
+        Side length of the output crop in pixels (default 20 → 20×20).
+    physical_crop_size : float
+        Target physical crop size in µm. Used to compute per-recording
+        extract size as ``round(physical_crop_size / spacing)``.
+        Default 0.72 µm (= 20 px × 0.036 µm/px reference spacing).
     frame_rate : float, optional
         Recording frame rate in Hz. Stored in the returned ``TracksDataFrame``
         and persisted when saving with :meth:`TracksDataFrame.save_npz`.
@@ -169,12 +274,14 @@ def build_video_crops_dataset(
     Returns
     -------
     df : TracksDataFrame
-        Columns: x, y, frame, label, set, type, crop_idx.
+        Columns: x, y, frame, label, set, type, spacing, crop_idx.
         ``crop_idx`` is the row index into ``crops``.
+        ``spacing`` is the per-recording pixel spacing in µm/px.
     crops : np.ndarray
         Shape ``(N, crop_size, crop_size)``, dtype float32.
-        Raw pixel values from channel 0 of the ROCS video.
+        Physically-normalised crops from channel 0 of the ROCS video.
     """
+    exclude_set = set(exclude_dirs or [])
     rows: list[dict] = []
     crops: list[np.ndarray] = []
     set_id = 0
@@ -194,6 +301,11 @@ def build_video_crops_dataset(
             xml_path = _find_xml(rec_dir)
 
             rel = rec_dir.relative_to(base_dir)
+            if rec_dir.name in exclude_set:
+                if verbose:
+                    print(f"  skip {rel}: excluded")
+                continue
+
             if tif_path is None or xml_path is None:
                 missing = "TIF" if tif_path is None else "XML"
                 if verbose:
@@ -226,6 +338,7 @@ def build_video_crops_dataset(
             try:
                 with tifffile.TiffFile(str(tif_path)) as tif:
                     n_frames, n_channels, spacing = _get_tif_meta(tif)
+                    extract_size = max(1, round(physical_crop_size / spacing))
 
                     for frame_idx in sorted(needed.keys()):
                         if frame_idx >= n_frames:
@@ -237,10 +350,11 @@ def build_video_crops_dataset(
                         for label_idx, x, y in needed[frame_idx]:
                             px = int(round(x / spacing))
                             py = int(round(y / spacing))
-                            crop = _extract_crop(frame_ch0, py, px, crop_size)
+                            crop = _extract_crop(frame_ch0, py, px, extract_size)
                             if crop is None:
                                 n_skipped += 1
                                 continue
+                            crop = _resize_crop(crop, crop_size)
                             crops.append(crop)
                             rows.append(
                                 {
@@ -250,6 +364,7 @@ def build_video_crops_dataset(
                                     "label": label_idx,
                                     "set": set_id,
                                     "type": particle_type,
+                                    "spacing": spacing,
                                     "crop_idx": len(crops) - 1,
                                 }
                             )
@@ -263,7 +378,8 @@ def build_video_crops_dataset(
                 skip_str = f"  ({n_skipped} skipped)" if n_skipped else ""
                 print(
                     f"  {str(rel):<50s}  set={set_id:3d}  "
-                    f"particles={len(particles):4d}  detections={n_dets:5d}{skip_str}"
+                    f"particles={len(particles):4d}  detections={n_dets:5d}"
+                    f"  spacing={spacing:.4f} µm/px  extract={extract_size}px{skip_str}"
                 )
             set_id += 1
 

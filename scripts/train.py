@@ -11,7 +11,7 @@ from trajan.visualization import (plot_classification_report,
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--config", default="configs/base.yaml")
+    parser.add_argument("--config", default="configs/cnn_embed.yaml")
     args = parser.parse_args()
 
     with open(args.config) as f:
@@ -20,7 +20,10 @@ if __name__ == "__main__":
     best_val_loss, run_dir, best_model, train_loader, val_loader, display_labels = run(cfg)
 
     mode = cfg["data"].get("mode", "graph")
-    for loader, split in [(train_loader, "train"), (val_loader, "val")]:
+    loaders = [(train_loader, "train")]
+    if val_loader is not None:
+        loaders.append((val_loader, "val"))
+    for loader, split in loaders:
         split_dir = run_dir / split
         split_dir.mkdir(exist_ok=True)
         report_df, cm_df = evaluate(best_model, loader, display_labels, mode=mode)

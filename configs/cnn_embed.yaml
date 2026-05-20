@@ -5,17 +5,17 @@ output_dir: "runs"
 data:
   path: "data/cytoplasmic/tracks.csv"
   frame_rate: 10
-  test_size: 0.25
   mode: "cnn_embed"                           # "graph" (trajectories only) | "video" (live CNN+GNN) | "cnn_embed" (pre-trained CNN embeddings as graph nodes)
-  video_path: "data/cytoplasmic/video_crops/video_crops_24.npz"  # required for mode: video or cnn_embed
+  video_path: "data/cytoplasmic/video_crops/video_crops_20.npz"  # required for mode: video or cnn_embed
   test_tracks:                          # held-out test set (excluded from both train and val)
-    late_endosome: [17]
-    golgi: [23]
-    postgolgitoendosome: [33]
-  val_tracks:                           # manual validation split (overrides test_size/seed)
-    late_endosome: [1, 3, 5, 8, 11, 14]
-    golgi: [20, 24]
-    postgolgitoendosome: [28, 29, 34, 35]
+    late_endosome: [2, 5, 9, 11]
+    golgi: [22]
+    postgolgitoendosome: [24, 26, 29]
+  val_size: 0.25         # random val fraction (0 or null = no val; ignored when val_tracks is set)
+  # val_tracks:                           # manual val split (overrides val_size)
+  #   late_endosome: [1, 3, 5, 8, 11, 14]
+  #   golgi: [20, 24]
+  #   postgolgitoendosome: [28, 29, 34, 35]
 
 graph:
   node_features: "position"             # "velocity" (vx,vy nodes) or "position" (x,y nodes); ignored when mode: cnn_embed
@@ -42,8 +42,11 @@ training:
   sample_balanced: true
   weighted_loss: false
   dataset_size_multiplier: 3            # scales sampled trajectories: size = multiplier * total_frames / mean(Dt_range)
-  patience: 10                          # early stopping: epochs with no improvement before stopping
-  min_delta: 1.0e-4                     # early stopping: minimum change to count as improvement
+  early_stopping:
+    monitor: "val_loss"    # "val_loss" | "train_loss" | null (disabled)
+    patience: 10
+    min_delta: 1.0e-4
+  best_model: "checkpoint"              # "checkpoint" (best monitored metric) | "last" (final epoch)
   scheduler:                            # warmup + cosine annealing (remove comment to enable)
     warmup_epochs: 5                    # linear warmup duration (epochs)
     start_factor: 0.1                   # initial LR fraction at warmup start (ramps to 1.0)

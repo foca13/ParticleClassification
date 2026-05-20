@@ -376,8 +376,26 @@ class TracksDataFrame(pd.DataFrame):
         return pd.DataFrame(rows)
 
     # ------------------------------------------------------------------
-    # Serialisation — npz (default) and HDF5 (optional, requires h5py)
+    # Serialisation — CSV, npz (default) and HDF5 (optional, requires h5py)
     # ------------------------------------------------------------------
+
+    def save_csv(self, path: Union[str, pathlib.Path], source: str = "") -> None:
+        """Write tracks to a CSV file with a metadata comment header.
+
+        The header line encodes frame_rate and an optional source tag so that
+        the file can be identified by human readers. ``pd.read_csv(..., skiprows=1)``
+        skips it correctly when reloading.
+        """
+        path = pathlib.Path(path)
+        parts = []
+        if self.frame_rate is not None:
+            parts.append(f"frame_rate={self.frame_rate}")
+        if source:
+            parts.append(f"source={source}")
+        header = "# " + ", ".join(parts) if parts else "#"
+        with open(path, "w") as f:
+            f.write(header + "\n")
+            self.to_csv(f, index=False)
 
     def save_npz(self, path: Union[str, pathlib.Path], crops: Optional[np.ndarray] = None) -> None:
         """Save tracks and (optionally) crops to a single ``.npz`` file.

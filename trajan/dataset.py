@@ -1,4 +1,5 @@
 from enum import Enum
+from pathlib import Path
 from typing import Literal, Optional, Tuple
 
 import numpy as np
@@ -267,4 +268,142 @@ class PositionGraphDataset(_GraphDatasetBase):
         graph = graph.clone()
         graph.x = graph.x / step_std
         graph.x = graph.x - graph.x.mean(dim=0)
+        return graph
+
+
+# ---------------------------------------------------------------------------
+# CNN-embedding node dataset
+# ---------------------------------------------------------------------------
+
+class CnnEmbedGraphDataset(_GraphDatasetBase):
+    """Graph dataset where node features are the original kinematic features
+    concatenated with pre-computed CNN crop embeddings.
+
+    A trained ``SingleCropCNN`` is loaded from ``checkpoint`` and run **once**
+    at initialisation on all crops to produce a fixed embedding table of shape
+    ``(N_crops, embed_dim // 2)``. Each node's feature vector becomes
+    ``[kinematic_features | cnn_embedding]``, preserving the motion signal
+    while adding visual context. Supports both velocity and position node graphs.
+
+    Parameters
+    ----------
+    graph_dataset, Dt_range, dataset_size, transform, target,
+    sample_balanced : same as ``_GraphDatasetBase``.
+    crops : array-like
+        Crop array of shape ``(N, H, W)`` or ``(N, 1, H, W)``. Required.
+    checkpoint : str or Path
+        Path to a ``CropCNNClassifier`` Lightning checkpoint produced by
+        ``scripts/train_cnn.py``.
+    node_features : {"velocity", "position"}
+        Kinematic feature type of ``graph_dataset``. Controls how the original
+        node features are normalised before concatenation with CNN embeddings,
+        and which graph-level features (persistence vs. radius of gyration) are
+        computed.
+    velocity_std : float
+        Normalisation factor for velocity node features. Only used when
+        ``node_features == "velocity"``. Default 1.0.
+    embed_batch_size : int
+        Batch size used when running the CNN over all crops. Default 512.
+    """
+
+    def __init__(
+        self,
+        graph_dataset: list,
+        Dt_range: Tuple[int, int],
+        dataset_size: int,
+        transform: callable = None,
+        target: Literal["edges", "nodes", "global"] = "global",
+        sample_balanced: bool = True,
+        crops=None,
+        checkpoint: str = None,
+        node_features: str = "velocity",
+        velocity_std: float = 1.0,
+        embed_batch_size: int = 512,
+    ) -> None:
+        if crops is None:
+            raise ValueError("CnnEmbedGraphDataset requires crops (load data from npz).")
+        if checkpoint is None:
+            raise ValueError("CnnEmbedGraphDataset requires a CNN checkpoint path.")
+        if node_features not in ("velocity", "position"):
+            raise ValueError(f"node_features must be 'velocity' or 'position', got {node_features!r}")
+
+        # Pass crops=None to base so __getitem__ returns graph-only (no (graph, imgs) tuple)
+        super().__init__(graph_dataset, Dt_range, dataset_size, transform, target, sample_balanced, crops=None)
+
+        self.node_features = node_features
+        self.velocity_std = velocity_std
+
+        raw_crops = _load_crops(crops)  # (N, 1, H, W) float32 tensor
+        print(f"Pre-computing CNN embeddings for {len(raw_crops)} crops …")
+        self.node_embeddings = self._extract_embeddings(raw_crops, Path(checkpoint), embed_batch_size)
+        print(f"  Embedding shape: {tuple(self.node_embeddings.shape)}")
+
+    @staticmethod
+    def _extract_embeddings(crops: torch.Tensor, checkpoint: Path, batch_size: int) -> torch.Tensor:
+        from trajan.custom_models.cnn import load_single_crop_cnn_from_checkpoint
+
+        model = load_single_crop_cnn_from_checkpoint(str(checkpoint))
+
+        embeddings = []
+        with torch.no_grad():
+            for start in range(0, len(crops), batch_size):
+                batch = crops[start:start + batch_size]  # (B, 1, H, W)
+                # Per-crop 2nd–98th percentile normalisation (matches training)
+                B = batch.shape[0]
+                flat = batch.view(B, -1)
+                lo = flat.quantile(0.02, dim=1).view(B, 1, 1, 1)
+                hi = flat.quantile(0.98, dim=1).view(B, 1, 1, 1)
+                batch = ((batch - lo) / (hi - lo).clamp(min=1e-6)).clamp(0.0, 1.0)
+                embeddings.append(model.embed(batch))
+
+        return torch.cat(embeddings, dim=0)  # (N_crops, embed_dim // 2)
+
+    def _process_subgraph(self, graph: Data) -> Data:
+        cnn_emb = self.node_embeddings[graph.crop_idx]  # (N, embed_dim // 2)
+
+        if self.node_features == "velocity":
+            graph = self._process_velocity(graph, cnn_emb)
+        else:
+            graph = self._process_position(graph, cnn_emb)
+
+        return graph
+
+    def _process_velocity(self, graph: Data, cnn_emb: torch.Tensor) -> Data:
+        velocities = graph.x  # (N, 2)
+        speeds = torch.norm(velocities, dim=1)
+        if velocities.shape[0] > 1:
+            v_norm = velocities / (speeds.unsqueeze(1) + 1e-10)
+            persistence = (v_norm[:-1] * v_norm[1:]).sum(dim=1).mean()
+        else:
+            persistence = torch.zeros(1, device=velocities.device).squeeze()
+
+        graph.persistence = persistence.unsqueeze(0)
+        graph.graph_features = persistence.unsqueeze(0).unsqueeze(0)  # (1, 1)
+
+        graph = graph.clone()
+        vel_normed = graph.x / self.velocity_std
+        graph.x = torch.cat([vel_normed, cnn_emb], dim=1)  # (N, 2 + embed_dim // 2)
+        return graph
+
+    def _process_position(self, graph: Data, cnn_emb: torch.Tensor) -> Data:
+        coords = graph.x  # (N, 2)
+        steps = torch.diff(coords, dim=0)
+        step_sizes = torch.norm(steps, dim=1)
+        local_scale = step_sizes.mean() + 1e-10
+
+        T = coords.shape[0]
+        centered = coords - coords.mean(dim=0)
+        rg = torch.norm(centered, dim=1).pow(2).mean().sqrt()
+        expected_rg = torch.sqrt(local_scale ** 2 * T / 2)
+        normalized_rg = rg / (expected_rg + 1e-10)
+
+        graph.local_scale = local_scale.unsqueeze(0)
+        graph.normalized_rg = normalized_rg.unsqueeze(0)
+        graph.graph_features = torch.stack([local_scale, normalized_rg]).unsqueeze(0)  # (1, 2)
+
+        step_std = (step_sizes.std() if step_sizes.numel() > 1 else local_scale - 1e-10) + 1e-10
+        graph = graph.clone()
+        pos_normed = graph.x / step_std
+        pos_normed = pos_normed - pos_normed.mean(dim=0)
+        graph.x = torch.cat([pos_normed, cnn_emb], dim=1)  # (N, 2 + embed_dim // 2)
         return graph

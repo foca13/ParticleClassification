@@ -24,7 +24,7 @@ from PIL import Image, ImageDraw, ImageTk
 from trajan.data import parse_particle_tree
 
 HAND_CURSOR = "pointinghand" if sys.platform == "darwin" else "hand2"
-SPACING = 0.036
+SPACING = 0.1435
 
 
 # ---------------------------------------------------------------------------

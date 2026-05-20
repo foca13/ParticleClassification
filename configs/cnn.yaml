@@ -4,18 +4,18 @@ output_dir: "runs/cnn"
 data:
   video_path: "data/cytoplasmic/video_crops/video_crops_20.npz"
   frame_rate: 10
-  test_size: 0.25
   mode: "crop"           # "crop" (one detection per sample) or "trajectory" (one track per sample)
   min_length: 5          # only used in trajectory mode
   max_crops_per_traj: 30  # max crops sampled per trajectory per epoch (null = no limit)
   test_tracks:                          # held-out test set (excluded from both train and val)
-    late_endosome: [17]
-    golgi: [23]
-    postgolgitoendosome: [33]
-  val_tracks:
-    late_endosome:       [12]
-    golgi:               [24]
-    postgolgitoendosome: [25, 35]
+    late_endosome: [2, 5, 9, 11]
+    golgi: [22]
+    postgolgitoendosome: [24, 26, 29]
+  val_size: 0.0          # random val fraction (0 or null = no val; ignored when val_tracks is set)
+  # val_tracks:           # manual val split (overrides val_size)
+  #   late_endosome:       [11, 15, 0]
+  #   golgi:               [20, 21]
+  #   postgolgitoendosome: [31, 29, 32]
 
 model:
   channels: [16, 32]   # conv block output channels (one block per entry)
@@ -26,7 +26,10 @@ training:
   lr: 1.0e-3
   weight_decay: 1.0e-4
   batch_size: 32
-  num_epochs: 60
+  num_epochs: 40
   weighted_loss: true
-  patience: 10
-  min_delta: 1.0e-4
+  early_stopping:
+    monitor: "train_loss"          # "val_loss" | "train_loss" | null (disabled)
+    patience: 20
+    min_delta: 1.0e-4
+  best_model: "last"       # "checkpoint" (best monitored metric) | "last" (final epoch)

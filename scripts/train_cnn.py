@@ -118,6 +118,10 @@ def _collate(batch):
 class CropDataset(Dataset):
     """One sample = one detection crop, normalised per-crop.
 
+    Trajectories are kept grouped so that ``resample()`` can pick at most
+    ``max_crops_per_traj`` crops per trajectory each epoch, reducing
+    intra-trajectory correlation.
+
     Parameters
     ----------
     tracks : TracksDataFrame
@@ -125,6 +129,9 @@ class CropDataset(Dataset):
     crops : np.ndarray of shape ``(N, H, W)`` or ``(N, 1, H, W)``
     label_map : dict[str, int]
     augment : bool
+    max_crops_per_traj : int or None
+        If set, each call to ``resample()`` randomly selects at most this
+        many crops per trajectory. ``None`` keeps all crops (no subsampling).
     """
 
     def __init__(
@@ -133,16 +140,36 @@ class CropDataset(Dataset):
         crops: np.ndarray,
         label_map: dict,
         augment: bool = False,
+        max_crops_per_traj: int = None,
     ) -> None:
         crops_t = torch.tensor(np.asarray(crops, dtype=np.float32))
         if crops_t.ndim == 3:
             crops_t = crops_t.unsqueeze(1)   # (N, 1, H, W)
         self.crops = crops_t
         self.augment = augment
+        self.max_crops_per_traj = max_crops_per_traj
 
-        valid = tracks[tracks["type"].isin(label_map)]
-        self.crop_idxs = valid["crop_idx"].values.astype(int)
-        self.labels = np.array([label_map[t] for t in valid["type"].values], dtype=np.int64)
+        self._traj_groups: list = []
+        for (ptype, *_), grp in tracks.groupby(["type", "set", "label"]):
+            if ptype not in label_map:
+                continue
+            idxs = grp.sort_values("frame")["crop_idx"].values.astype(int)
+            self._traj_groups.append((idxs, label_map[ptype]))
+
+        self.resample()
+
+    def resample(self) -> None:
+        """Re-draw per-trajectory crop subsets. Call once per epoch."""
+        all_idxs, all_labels = [], []
+        for idxs, label in self._traj_groups:
+            if self.max_crops_per_traj is not None and len(idxs) > self.max_crops_per_traj:
+                chosen = np.random.choice(idxs, self.max_crops_per_traj, replace=False)
+            else:
+                chosen = idxs
+            all_idxs.append(chosen)
+            all_labels.append(np.full(len(chosen), label, dtype=np.int64))
+        self.crop_idxs = np.concatenate(all_idxs)
+        self.labels = np.concatenate(all_labels)
 
     def __len__(self) -> int:
         return len(self.labels)
@@ -178,7 +205,6 @@ class CNNClassifier(L.LightningModule):
         self.lr = lr
         self.weight_decay = weight_decay
         self.loss_fn = nn.CrossEntropyLoss(weight=class_weights)
-        self.save_hyperparameters(ignore=["model", "class_weights"])
 
     def forward(self, imgs: torch.Tensor, batch_idx: torch.Tensor) -> torch.Tensor:
         return self.model(imgs, batch_idx)
@@ -222,7 +248,6 @@ class CropCNNClassifier(L.LightningModule):
         self.lr = lr
         self.weight_decay = weight_decay
         self.loss_fn = nn.CrossEntropyLoss(weight=class_weights)
-        self.save_hyperparameters(ignore=["model", "class_weights"])
 
     def forward(self, imgs: torch.Tensor) -> torch.Tensor:
         return self.model(imgs)
@@ -249,6 +274,50 @@ class CropCNNClassifier(L.LightningModule):
         return torch.optim.Adam(
             self.parameters(), lr=self.lr, weight_decay=self.weight_decay
         )
+
+
+# ---------------------------------------------------------------------------
+# Callbacks
+# ---------------------------------------------------------------------------
+
+class ResampleCallback(L.Callback):
+    """Re-draw per-trajectory crop subsets at the start of every train epoch."""
+
+    def __init__(self, dataset: CropDataset) -> None:
+        self.dataset = dataset
+
+    def on_train_epoch_start(self, trainer, pl_module) -> None:
+        self.dataset.resample()
+
+
+def _batch_to_device(batch, device):
+    if isinstance(batch, (list, tuple)):
+        return type(batch)(_batch_to_device(b, device) for b in batch)
+    return batch.to(device) if isinstance(batch, torch.Tensor) else batch
+
+
+class EpochEvalCallback(L.Callback):
+    """Log loss and accuracy on a held-out loader at the end of every epoch."""
+
+    def __init__(self, loader: DataLoader, prefix: str = "test") -> None:
+        self.loader = loader
+        self.prefix = prefix
+
+    def on_train_epoch_end(self, trainer: L.Trainer, pl_module: L.LightningModule) -> None:
+        pl_module.eval()
+        total_loss, total_acc, total_n = 0.0, 0.0, 0
+        device = pl_module.device
+        with torch.no_grad():
+            for batch in self.loader:
+                batch = _batch_to_device(batch, device)
+                loss, acc, bs = pl_module._step(batch)
+                total_loss += loss.item() * bs
+                total_acc += acc.item() * bs
+                total_n += bs
+        pl_module.train()
+        if total_n > 0:
+            pl_module.log(f"{self.prefix}_loss", total_loss / total_n, prog_bar=True, on_step=False, on_epoch=True)
+            pl_module.log(f"{self.prefix}_acc",  total_acc  / total_n, prog_bar=True, on_step=False, on_epoch=True)
 
 
 # ---------------------------------------------------------------------------
@@ -288,32 +357,73 @@ def evaluate_crops(classifier: CropCNNClassifier, loader: DataLoader, display_la
     return report_df, cm_df
 
 
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-def print_split_summary(train_data, val_data) -> None:
+def plot_training_curves(metrics_csv: Path, run_dir: Path) -> None:
+    """Read CSVLogger metrics and save loss + accuracy training curves."""
+    df = pd.read_csv(metrics_csv)
+
+    fig, axes = plt.subplots(1, 2, figsize=(10, 4))
+
+    for ax, metric in zip(axes, ["loss", "acc"]):
+        for split in ["train", "val", "test"]:
+            col = f"{split}_{metric}"
+            if col in df.columns:
+                rows = df[["epoch", col]].dropna()
+                if not rows.empty:
+                    ax.plot(rows["epoch"], rows[col], label=split)
+        ax.set_xlabel("Epoch")
+        ax.set_title(metric.capitalize())
+        ax.legend()
+
+    fig.tight_layout()
+    fig.savefig(run_dir / "training_curves.png", dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+
+def print_split_summary(train_data, val_data=None, test_data=None) -> None:
     train_desc = train_data.describe_tracks(print_msg=False)
-    val_desc   = val_data.describe_tracks(print_msg=False)
+    val_desc   = val_data.describe_tracks(print_msg=False) if val_data is not None else {}
+    test_desc  = test_data.describe_tracks(print_msg=False) if test_data is not None else {}
     classes = train_desc["particle_types"]
 
     col_w = max(len(c) for c in classes) + 2
-    header = (
-        f"  {'Class':<{col_w}}  {'Train recs':>10}  {'Train tracks':>12}"
-        f"  {'Avg len':>7}  {'Val recs':>9}  {'Val tracks':>10}  {'Avg len':>7}"
-    )
-    print("\nTrain / Val split:")
+    header = f"  {'Class':<{col_w}}  {'Train recs':>10}  {'Train tracks':>12}  {'Avg len':>7}"
+    if val_data is not None:
+        header += f"  {'Val recs':>9}  {'Val tracks':>10}  {'Avg len':>7}"
+    if test_data is not None:
+        header += f"  {'Test recs':>9}  {'Test tracks':>11}  {'Avg len':>7}"
+
+    title_parts = ["Train"]
+    if val_data is not None:
+        title_parts.append("Val")
+    if test_data is not None:
+        title_parts.append("Test")
+    print(f"\n{' / '.join(title_parts)} split:")
     print(header)
     print("  " + "-" * (len(header) - 2))
     for cls in classes:
         tr = train_desc.get(cls, {})
-        va = val_desc.get(cls, {})
-        print(
+        row = (
             f"  {cls:<{col_w}}  {tr.get('n_recordings', 0):>10}  "
             f"{tr.get('n_tracks', 0):>12}  {tr.get('avg_track_len', 0):>7.1f}"
-            f"  {va.get('n_recordings', 0):>9}  "
-            f"{va.get('n_tracks', 0):>10}  {va.get('avg_track_len', 0):>7.1f}"
         )
+        if val_data is not None:
+            va = val_desc.get(cls, {})
+            row += (
+                f"  {va.get('n_recordings', 0):>9}  "
+                f"{va.get('n_tracks', 0):>10}  {va.get('avg_track_len', 0):>7.1f}"
+            )
+        if test_data is not None:
+            te = test_desc.get(cls, {})
+            row += (
+                f"  {te.get('n_recordings', 0):>9}  "
+                f"{te.get('n_tracks', 0):>11}  {te.get('avg_track_len', 0):>7.1f}"
+            )
+        print(row)
     print()
 
 
@@ -336,27 +446,38 @@ def run(cfg: dict) -> None:
     display_labels = desc["particle_types"]
     label_map = {name: i for i, name in enumerate(display_labels)}
 
-    val_tracks_cfg = cfg["data"].get("val_tracks")
-    if val_tracks_cfg:
-        train_data, val_data = data.split_train_test_manual(val_tracks_cfg)
+    test_tracks_cfg = cfg["data"].get("test_tracks")
+    if test_tracks_cfg is not None:
+        remaining_data, test_data = data.split_train_test_manual(test_tracks_cfg)
     else:
-        train_data, val_data = data.split_train_test(
-            test_size=cfg["data"].get("test_size", 0.25),
-            seed=cfg.get("seed", 42),
-        )
+        remaining_data, test_data = data, None
 
-    print_split_summary(train_data, val_data)
+    val_tracks_cfg = cfg["data"].get("val_tracks")
+    val_size = cfg["data"].get("val_size", cfg["data"].get("test_size", 0.25))
+    if val_tracks_cfg:
+        train_data, val_data = remaining_data.split_train_test_manual(val_tracks_cfg)
+    elif val_size:
+        train_data, val_data = remaining_data.split_train_test(
+            test_size=float(val_size), seed=cfg.get("seed", 42)
+        )
+    else:
+        train_data, val_data = remaining_data, None
+
+    print_split_summary(train_data, val_data, test_data)
 
     mode = cfg["data"].get("mode", "trajectory")
     cnn_cfg = cfg.get("model", {})
     batch_size = cfg["training"].get("batch_size", 32)
     lr = float(cfg["training"].get("lr", 1e-3))
     weight_decay = float(cfg["training"].get("weight_decay", 1e-4))
+    min_length = cfg["data"].get("min_length", 5)
 
     if mode == "crop":
-        train_ds = CropDataset(train_data, crops, label_map, augment=True)
-        val_ds   = CropDataset(val_data,   crops, label_map, augment=False)
-        print(f"\nDataset sizes — train: {len(train_ds)}, val: {len(val_ds)}")
+        max_crops_per_traj = cfg["data"].get("max_crops_per_traj", None)
+        train_ds = CropDataset(train_data, crops, label_map, augment=True, max_crops_per_traj=max_crops_per_traj)
+        val_ds   = CropDataset(val_data, crops, label_map, augment=False) if val_data is not None else None
+        size_msg = f"train: {len(train_ds)}" + (f", val: {len(val_ds)}" if val_ds else "")
+        print(f"\nDataset sizes — {size_msg}")
 
         if cfg["training"].get("weighted_loss", False):
             counts = np.bincount(train_ds.labels, minlength=len(display_labels)).astype(float)
@@ -368,7 +489,7 @@ def run(cfg: dict) -> None:
             class_weights = None
 
         train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True)
-        val_loader   = DataLoader(val_ds,   batch_size=batch_size, shuffle=False)
+        val_loader   = DataLoader(val_ds, batch_size=batch_size, shuffle=False) if val_ds is not None else None
 
         inner_model = SingleCropCNN(
             channels=tuple(cnn_cfg.get("channels", [16, 32, 64])),
@@ -381,10 +502,10 @@ def run(cfg: dict) -> None:
         )
 
     else:  # trajectory
-        min_length = cfg["data"].get("min_length", 5)
         train_ds = TrajectoryCropDataset(train_data, crops, label_map, min_length=min_length, augment=True)
-        val_ds   = TrajectoryCropDataset(val_data,   crops, label_map, min_length=min_length, augment=False)
-        print(f"\nDataset sizes — train: {len(train_ds)}, val: {len(val_ds)}")
+        val_ds   = TrajectoryCropDataset(val_data, crops, label_map, min_length=min_length, augment=False) if val_data is not None else None
+        size_msg = f"train: {len(train_ds)}" + (f", val: {len(val_ds)}" if val_ds else "")
+        print(f"\nDataset sizes — {size_msg}")
 
         if cfg["training"].get("weighted_loss", False):
             train_labels = [label for _, label in train_ds.samples]
@@ -397,7 +518,7 @@ def run(cfg: dict) -> None:
             class_weights = None
 
         train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True,  collate_fn=_collate)
-        val_loader   = DataLoader(val_ds,   batch_size=batch_size, shuffle=False, collate_fn=_collate)
+        val_loader   = DataLoader(val_ds, batch_size=batch_size, shuffle=False, collate_fn=_collate) if val_ds is not None else None
 
         inner_model = CropSequenceCNN(
             channels=tuple(cnn_cfg.get("channels", [16, 32, 64])),
@@ -410,18 +531,56 @@ def run(cfg: dict) -> None:
         )
 
     # ------------------------------------------------------------------
+    # Test loader (built early so the per-epoch callback can use it)
+    # ------------------------------------------------------------------
+    if test_data is not None:
+        if mode == "crop":
+            test_ds = CropDataset(test_data, crops, label_map, augment=False)
+            test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False)
+        else:
+            test_ds = TrajectoryCropDataset(test_data, crops, label_map, min_length=min_length, augment=False)
+            test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False, collate_fn=_collate)
+    else:
+        test_loader = None
+
+    # ------------------------------------------------------------------
     # Run directory & callbacks
     # ------------------------------------------------------------------
     run_dir = Path(cfg.get("output_dir", "runs/cnn")) / datetime.now().strftime("%Y%m%d_%H%M%S")
     run_dir.mkdir(parents=True, exist_ok=True)
 
     logger = CSVLogger(save_dir=str(run_dir.parent), name="", version=run_dir.name)
-    checkpoint_cb = ModelCheckpoint(dirpath=run_dir, monitor="val_loss", mode="min", save_top_k=1)
-    early_stop_cb = EarlyStopping(
-        monitor="val_loss", mode="min",
-        patience=int(cfg["training"].get("patience", 10)),
-        min_delta=float(cfg["training"].get("min_delta", 1e-4)),
-    )
+
+    # Resolve early-stopping config (support both nested and legacy flat keys).
+    es_cfg = cfg["training"].get("early_stopping") or {}
+    if not es_cfg and "patience" in cfg["training"]:
+        # backward-compat: top-level patience/min_delta
+        es_cfg = {
+            "monitor": "val_loss" if val_data is not None else "train_loss",
+            "patience": cfg["training"]["patience"],
+            "min_delta": cfg["training"].get("min_delta", 1e-4),
+        }
+    es_monitor = es_cfg.get("monitor")   # None = disabled
+    best_model_cfg = cfg["training"].get("best_model", "checkpoint")
+
+    # When monitor is set, always save the best checkpoint regardless of best_model.
+    # best_model only controls which model is used for evaluation at the end.
+    if es_monitor is not None:
+        checkpoint_cb = ModelCheckpoint(dirpath=run_dir, monitor=es_monitor, mode="min", save_top_k=1, save_last=True)
+    else:
+        checkpoint_cb = ModelCheckpoint(dirpath=run_dir, save_last=True, save_top_k=0)
+
+    callbacks = [checkpoint_cb]
+    if es_monitor is not None:
+        callbacks.append(EarlyStopping(
+            monitor=es_monitor, mode="min",
+            patience=int(es_cfg.get("patience", 10)),
+            min_delta=float(es_cfg.get("min_delta", 1e-4)),
+        ))
+    if test_loader is not None:
+        callbacks.append(EpochEvalCallback(test_loader, prefix="test"))
+    if mode == "crop":
+        callbacks.append(ResampleCallback(train_ds))
 
     # ------------------------------------------------------------------
     # Training
@@ -429,10 +588,20 @@ def run(cfg: dict) -> None:
     trainer = L.Trainer(
         max_epochs=cfg["training"].get("num_epochs", 50),
         accelerator="auto",
-        callbacks=[checkpoint_cb, early_stop_cb],
+        callbacks=callbacks,
         logger=logger,
     )
-    trainer.fit(classifier, train_loader, val_loader)
+    if val_loader is not None:
+        trainer.fit(classifier, train_loader, val_loader)
+    else:
+        trainer.fit(classifier, train_loader)
+
+    metrics_csv = Path(trainer.logger.log_dir) / "metrics.csv"
+    if metrics_csv.exists():
+        plot_training_curves(metrics_csv, run_dir)
+    hparams_yaml = Path(trainer.logger.log_dir) / "hparams.yaml"
+    if hparams_yaml.exists():
+        hparams_yaml.unlink()
 
     cfg["training"]["actual_epochs"] = trainer.current_epoch + 1
 
@@ -451,16 +620,23 @@ def run(cfg: dict) -> None:
     # Load best checkpoint and evaluate
     # ------------------------------------------------------------------
     LitClass = CropCNNClassifier if mode == "crop" else CNNClassifier
-    best = (
-        LitClass.load_from_checkpoint(
+    if best_model_cfg == "last":
+        best = classifier
+    elif checkpoint_cb.best_model_path:
+        best = LitClass.load_from_checkpoint(
             checkpoint_cb.best_model_path, model=inner_model, class_weights=class_weights
         )
-        if checkpoint_cb.best_model_path
-        else classifier
-    )
+    else:
+        best = classifier
     eval_fn = evaluate_crops if mode == "crop" else evaluate
 
-    for loader, split in [(train_loader, "train"), (val_loader, "val")]:
+    loaders = [(train_loader, "train")]
+    if val_loader is not None:
+        loaders.append((val_loader, "val"))
+    if test_loader is not None:
+        loaders.append((test_loader, "test"))
+
+    for loader, split in loaders:
         split_dir = run_dir / split
         split_dir.mkdir(exist_ok=True)
         report_df, cm_df = eval_fn(best, loader, display_labels)

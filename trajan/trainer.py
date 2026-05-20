@@ -18,7 +18,7 @@ from torchvision.transforms import Compose
 
 from trajan.custom_models.magik import MagikMPM, ImageGraphConv
 from trajan.data import TracksDataFrame
-from trajan.dataset import VelocityGraphDataset, PositionGraphDataset, _normalize_imgs
+from trajan.dataset import VelocityGraphDataset, PositionGraphDataset, CnnEmbedGraphDataset, _normalize_imgs
 from trajan.graph import VelocityGraphFromTrajectories, PositionGraphFromTrajectories
 from trajan.transforms import RandomFlip, RandomRotation
 from trajan.visualization import plot_confusion_matrix, plot_classification_report, save_classification_report
@@ -35,7 +35,7 @@ class VideoGraphClassifier(dl.CategoricalClassifier):
     def forward(self, graph, imgs):
         return self.model(graph, imgs)
 
-    def training_step(self, batch, batch_idx):
+    def training_step(self, batch, _):
         graph, imgs = batch
         self._current_batch_size = graph.num_graphs
         y_hat = self(graph, imgs)
@@ -44,13 +44,44 @@ class VideoGraphClassifier(dl.CategoricalClassifier):
         self.log_metrics("train", y_hat, graph.y, on_step=True, on_epoch=True, prog_bar=True, logger=True)
         return loss
 
-    def validation_step(self, batch, batch_idx):
+    def validation_step(self, batch, _):
         graph, imgs = batch
         self._current_batch_size = graph.num_graphs
         y_hat = self(graph, imgs)
         loss = self.compute_loss(y_hat, graph.y)
         self.log("val_loss", loss, on_step=True, on_epoch=True, prog_bar=True, logger=True)
         self.log_metrics("val", y_hat, graph.y, on_step=True, on_epoch=True, prog_bar=True, logger=True)
+
+
+class GraphEpochEvalCallback(L.Callback):
+    """Log loss and accuracy on a held-out graph loader at the end of every epoch."""
+
+    def __init__(self, loader, prefix: str = "test", training_mode: str = "graph") -> None:
+        self.loader = loader
+        self.prefix = prefix
+        self.training_mode = training_mode
+
+    def on_train_epoch_end(self, trainer: L.Trainer, pl_module: L.LightningModule) -> None:
+        pl_module.eval()
+        total_loss, correct, total_n = 0.0, 0, 0
+        with torch.no_grad():
+            for batch in self.loader:
+                if self.training_mode == "video":
+                    graph, imgs = batch
+                    y_hat = pl_module(graph, imgs)
+                    y = graph.y
+                else:
+                    y_hat = pl_module(batch)
+                    y = batch.y
+                loss = pl_module.compute_loss(y_hat, y)
+                bs = y.size(0)
+                total_loss += loss.item() * bs
+                correct += (y_hat.argmax(dim=1) == y).sum().item()
+                total_n += bs
+        pl_module.train()
+        if total_n > 0:
+            pl_module.log(f"{self.prefix}_loss", total_loss / total_n, prog_bar=True, on_step=False, on_epoch=True)
+            pl_module.log(f"{self.prefix}_acc",  correct / total_n,     prog_bar=True, on_step=False, on_epoch=True)
 
 
 def check_val_coverage(dataset, num_classes: int, display_labels: list) -> None:
@@ -65,29 +96,47 @@ def check_val_coverage(dataset, num_classes: int, display_labels: list) -> None:
         )
 
 
-def print_split_summary(train_data, val_data) -> None:
-    """Print a compact per-class summary of the train/val split."""
+def print_split_summary(train_data, val_data=None, test_data=None) -> None:
+    """Print a compact per-class summary of the train(/val)(/test) split."""
     train_desc = train_data.describe_tracks(print_msg=False)
-    val_desc = val_data.describe_tracks(print_msg=False)
+    val_desc = val_data.describe_tracks(print_msg=False) if val_data is not None else {}
+    test_desc = test_data.describe_tracks(print_msg=False) if test_data is not None else {}
     classes = train_desc["particle_types"]
 
     col_w = max(len(c) for c in classes) + 2
-    header = (
-        f"  {'Class':<{col_w}}  {'Train recs':>10}  {'Train tracks':>12}"
-        f"  {'Avg len':>7}  {'Val recs':>9}  {'Val tracks':>10}  {'Avg len':>7}"
-    )
-    print("\nTrain / Val split:")
+    header = f"  {'Class':<{col_w}}  {'Train recs':>10}  {'Train tracks':>12}  {'Avg len':>7}"
+    if val_data is not None:
+        header += f"  {'Val recs':>9}  {'Val tracks':>10}  {'Avg len':>7}"
+    if test_data is not None:
+        header += f"  {'Test recs':>9}  {'Test tracks':>11}  {'Avg len':>7}"
+
+    title_parts = ["Train"]
+    if val_data is not None:
+        title_parts.append("Val")
+    if test_data is not None:
+        title_parts.append("Test")
+    print(f"\n{' / '.join(title_parts)} split:")
     print(header)
     print("  " + "-" * (len(header) - 2))
     for cls in classes:
         tr = train_desc.get(cls, {})
-        va = val_desc.get(cls, {})
-        print(
+        row = (
             f"  {cls:<{col_w}}  {tr.get('n_recordings', 0):>10}  "
             f"{tr.get('n_tracks', 0):>12}  {tr.get('avg_track_len', 0):>7.1f}"
-            f"  {va.get('n_recordings', 0):>9}  "
-            f"{va.get('n_tracks', 0):>10}  {va.get('avg_track_len', 0):>7.1f}"
         )
+        if val_data is not None:
+            va = val_desc.get(cls, {})
+            row += (
+                f"  {va.get('n_recordings', 0):>9}  "
+                f"{va.get('n_tracks', 0):>10}  {va.get('avg_track_len', 0):>7.1f}"
+            )
+        if test_data is not None:
+            te = test_desc.get(cls, {})
+            row += (
+                f"  {te.get('n_recordings', 0):>9}  "
+                f"{te.get('n_tracks', 0):>11}  {te.get('avg_track_len', 0):>7.1f}"
+            )
+        print(row)
     print()
 
 
@@ -100,25 +149,25 @@ def build_run_id() -> str:
     return datetime.now().strftime("%Y%m%d_%H%M%S")
 
 
-def evaluate_full_trajectories(model, val_dataset, display_labels, training_mode, run_dir):
-    """Run inference on complete validation trajectories without subgraph sampling.
+def evaluate_full_trajectories(model, val_dataset, display_labels, training_mode, out_dir):
+    """Run inference on complete trajectories without subgraph sampling.
 
     Each trajectory in ``val_dataset.graph_dataset`` is processed in full and
     passed through the model as a single-graph batch. Results are written to
-    ``run_dir`` as CSV files and a confusion-matrix heatmap.
+    ``out_dir`` as CSV files and a confusion-matrix heatmap.
 
     Parameters
     ----------
     model : dl.CategoricalClassifier
         Trained model.
     val_dataset : _GraphDatasetBase
-        Validation dataset (provides ``graph_dataset``, ``_process_subgraph``,
+        Dataset (provides ``graph_dataset``, ``_process_subgraph``,
         and optionally ``crops``).
     display_labels : list[str]
         Class names in label order.
     training_mode : str
         ``"video"`` or ``"graph"``.
-    run_dir : Path
+    out_dir : Path
         Directory where result files are saved.
     """
     model.eval()
@@ -148,21 +197,20 @@ def evaluate_full_trajectories(model, val_dataset, display_labels, training_mode
     cm = confusion_matrix(truth, preds)
     cm_df = pd.DataFrame(cm, index=display_labels, columns=display_labels)
 
-    val_dir = run_dir / "val"
-    val_dir.mkdir(exist_ok=True)
+    out_dir.mkdir(exist_ok=True)
 
-    save_classification_report(report_df, val_dir / "full_traj_report.csv")
-    cm_df.to_csv(val_dir / "full_traj_confusion_matrix.csv")
+    save_classification_report(report_df, out_dir / "full_traj_report.csv")
+    cm_df.to_csv(out_dir / "full_traj_confusion_matrix.csv")
 
     fig = plot_confusion_matrix(cm_df, display_labels)
-    fig.savefig(val_dir / "full_traj_confusion_matrix.png")
+    fig.savefig(out_dir / "full_traj_confusion_matrix.png")
     plt.close(fig)
 
     fig = plot_classification_report(report_df)
-    fig.savefig(val_dir / "full_traj_report.png")
+    fig.savefig(out_dir / "full_traj_report.png")
     plt.close(fig)
 
-    print("\nFull-trajectory validation:")
+    print(f"\nFull-trajectory results ({out_dir.name}):")
     print(report_df.to_string())
 
     return report_df, cm_df
@@ -248,7 +296,7 @@ def run(cfg: dict, trial=None):
     frame_rate = cfg["data"]["frame_rate"]
     training_mode = cfg["data"].get("mode", "graph")
 
-    if training_mode == "video":
+    if training_mode in ("video", "cnn_embed"):
         data, crops = TracksDataFrame.load_npz(cfg["data"]["video_path"])
         data.frame_rate = frame_rate
     else:
@@ -258,17 +306,25 @@ def run(cfg: dict, trial=None):
     data_description = data.describe_tracks()
     display_labels = data_description["particle_types"]
 
-    val_tracks = cfg["data"].get("val_tracks")
-    if val_tracks is not None:
-        train_data, val_data = data.split_train_test_manual(val_tracks)
+    test_tracks_cfg = cfg["data"].get("test_tracks")
+    if test_tracks_cfg is not None:
+        remaining_data, test_data = data.split_train_test_manual(test_tracks_cfg)
     else:
-        train_data, val_data = data.split_train_test(
-            test_size=cfg["data"]["test_size"],
-            seed=cfg["seed"],
+        remaining_data, test_data = data, None
+
+    val_tracks = cfg["data"].get("val_tracks")
+    val_size = cfg["data"].get("val_size", cfg["data"].get("test_size", 0.25))
+    if val_tracks is not None:
+        train_data, val_data = remaining_data.split_train_test_manual(val_tracks)
+    elif val_size:
+        train_data, val_data = remaining_data.split_train_test(
+            test_size=float(val_size), seed=cfg["seed"]
         )
         cfg["data"]["val_tracks"] = "random_split"
+    else:
+        train_data, val_data = remaining_data, None
 
-    print_split_summary(train_data, val_data)
+    print_split_summary(train_data, val_data, test_data)
 
     class _InlineListDumper(yaml.Dumper):
         pass
@@ -286,6 +342,7 @@ def run(cfg: dict, trial=None):
     max_frame_gap = cfg["graph"]["max_frame_gap"]
     node_features = cfg["graph"].get("node_features", "velocity")
 
+    velocity_std = 1.0
     if node_features == "position":
         graph_builder = PositionGraphFromTrajectories.from_tracks(
             train_data, max_frame_gap
@@ -296,7 +353,7 @@ def run(cfg: dict, trial=None):
         )
 
     train_graphs = graph_builder(train_data, target_column="type", split_tracks=True)
-    val_graphs = graph_builder(val_data, target_column="type", split_tracks=True)
+    val_graphs = graph_builder(val_data, target_column="type", split_tracks=True) if val_data is not None else []
 
     # -------------------------------------------------------------------------
     # Datasets
@@ -314,34 +371,81 @@ def run(cfg: dict, trial=None):
 
     dm = cfg["training"]["dataset_size_multiplier"]
     train_dataset_size = int(dm * sum(len(g.x) for g in train_graphs) / np.mean(Dt_range))
-    val_dataset_size = 5 * int(dm * sum(len(g.x) for g in val_graphs) / np.mean(Dt_range))
+    val_dataset_size = 5 * int(dm * sum(len(g.x) for g in val_graphs) / np.mean(Dt_range)) if val_graphs else 0
 
-    crops_arg = crops if training_mode == "video" else None
-
-    if node_features == "position":
-        train_dataset = PositionGraphDataset(
+    cnn_ckpt = None
+    if training_mode == "cnn_embed":
+        cnn_ckpt = cfg["graph"]["cnn_embed"]["checkpoint"]
+        train_dataset = CnnEmbedGraphDataset(
             train_graphs, Dt_range, train_dataset_size,
             transform=transform, target="global",
             sample_balanced=cfg["training"]["sample_balanced"],
-            crops=crops_arg,
+            crops=crops,
+            checkpoint=cnn_ckpt,
+            node_features=node_features,
+            velocity_std=velocity_std,
         )
-        val_dataset = PositionGraphDataset(
+        val_dataset = CnnEmbedGraphDataset(
             val_graphs, Dt_range, val_dataset_size,
-            target="global", crops=crops_arg,
-        )
+            target="global",
+            crops=crops,
+            checkpoint=cnn_ckpt,
+            node_features=node_features,
+            velocity_std=velocity_std,
+        ) if val_graphs else None
     else:
-        train_dataset = VelocityGraphDataset(
-            train_graphs, Dt_range, train_dataset_size,
-            velocity_std=velocity_std, transform=transform,
-            target="global", sample_balanced=cfg["training"]["sample_balanced"],
-            crops=crops_arg,
-        )
-        val_dataset = VelocityGraphDataset(
-            val_graphs, Dt_range, val_dataset_size,
-            velocity_std=velocity_std, target="global", crops=crops_arg,
-        )
+        crops_arg = crops if training_mode == "video" else None
 
-    check_val_coverage(val_dataset, cfg["model"]["num_classes"], display_labels)
+        if node_features == "position":
+            train_dataset = PositionGraphDataset(
+                train_graphs, Dt_range, train_dataset_size,
+                transform=transform, target="global",
+                sample_balanced=cfg["training"]["sample_balanced"],
+                crops=crops_arg,
+            )
+            val_dataset = PositionGraphDataset(
+                val_graphs, Dt_range, val_dataset_size,
+                target="global", crops=crops_arg,
+            ) if val_graphs else None
+        else:
+            train_dataset = VelocityGraphDataset(
+                train_graphs, Dt_range, train_dataset_size,
+                velocity_std=velocity_std, transform=transform,
+                target="global", sample_balanced=cfg["training"]["sample_balanced"],
+                crops=crops_arg,
+            )
+            val_dataset = VelocityGraphDataset(
+                val_graphs, Dt_range, val_dataset_size,
+                velocity_std=velocity_std, target="global", crops=crops_arg,
+            ) if val_graphs else None
+
+    if val_dataset is not None:
+        check_val_coverage(val_dataset, cfg["model"]["num_classes"], display_labels)
+
+    # Build test dataset (if test_tracks configured).
+    # evaluate_full_trajectories iterates graph_dataset directly (ignores dataset_size),
+    # but we also need a loader for per-epoch test monitoring.
+    if test_data is not None:
+        test_graphs = graph_builder(test_data, target_column="type", split_tracks=True)
+        test_dataset_size = 5 * int(dm * sum(len(g.x) for g in test_graphs) / np.mean(Dt_range)) if test_graphs else 1
+        if training_mode == "cnn_embed":
+            test_dataset = CnnEmbedGraphDataset(
+                test_graphs, Dt_range, test_dataset_size,
+                target="global", crops=crops, checkpoint=cnn_ckpt,
+                node_features=node_features, velocity_std=velocity_std,
+            )
+        elif node_features == "position":
+            test_dataset = PositionGraphDataset(
+                test_graphs, Dt_range, test_dataset_size,
+                target="global", crops=crops_arg,
+            )
+        else:
+            test_dataset = VelocityGraphDataset(
+                test_graphs, Dt_range, test_dataset_size,
+                velocity_std=velocity_std, target="global", crops=crops_arg,
+            )
+    else:
+        test_dataset = None
 
     example_graph = train_dataset[0]
     if training_mode == "video":
@@ -356,8 +460,8 @@ def run(cfg: dict, trial=None):
         val_loader = torch.utils.data.DataLoader(
             val_dataset, batch_size=cfg["training"]["val_batch_size"],
             collate_fn=_collate_video,
-        )
-    else:
+        ) if val_dataset is not None else None
+    else:  # "graph" or "cnn_embed"
         train_loader = DataLoader(
             train_dataset, batch_size=cfg["training"]["batch_size"],
             shuffle=True, num_workers=0,
@@ -365,7 +469,21 @@ def run(cfg: dict, trial=None):
         val_loader = DataLoader(
             val_dataset, batch_size=cfg["training"]["val_batch_size"],
             num_workers=0,
-        )
+        ) if val_dataset is not None else None
+
+    if test_dataset is not None:
+        if training_mode == "video":
+            test_loader = torch.utils.data.DataLoader(
+                test_dataset, batch_size=cfg["training"]["val_batch_size"],
+                collate_fn=_collate_video,
+            )
+        else:
+            test_loader = DataLoader(
+                test_dataset, batch_size=cfg["training"]["val_batch_size"],
+                num_workers=0,
+            )
+    else:
+        test_loader = None
 
     # -------------------------------------------------------------------------
     # Model
@@ -444,25 +562,38 @@ def run(cfg: dict, trial=None):
     # -------------------------------------------------------------------------
     # Callbacks and logger
     # -------------------------------------------------------------------------
-    checkpoint_cb = ModelCheckpoint(
-        dirpath=run_dir,
-        monitor="val_loss",
-        mode="min",
-        save_top_k=1,
-    )
+    # Resolve early-stopping config (support both nested and legacy flat keys).
+    es_cfg = cfg["training"].get("early_stopping") or {}
+    if not es_cfg and "patience" in cfg["training"]:
+        es_cfg = {
+            "monitor": "val_loss" if val_dataset is not None else "train_loss",
+            "patience": cfg["training"]["patience"],
+            "min_delta": cfg["training"].get("min_delta", 1e-4),
+        }
+    es_monitor = es_cfg.get("monitor")   # None = disabled
+    best_model_cfg = cfg["training"].get("best_model", "checkpoint")
 
-    early_stop_cb = EarlyStopping(
-        monitor="val_loss",
-        mode="min",
-        patience=cfg["training"].get("patience", 10),
-        min_delta=cfg["training"].get("min_delta", 1e-4),
-    )
+    # When monitor is set, always save the best checkpoint regardless of best_model.
+    # best_model only controls which model is used for evaluation at the end.
+    if es_monitor is not None:
+        checkpoint_cb = ModelCheckpoint(dirpath=run_dir, monitor=es_monitor, mode="min", save_top_k=1, save_last=True)
+    else:
+        checkpoint_cb = ModelCheckpoint(dirpath=run_dir, save_last=True, save_top_k=0)
 
-    callbacks = [checkpoint_cb, early_stop_cb]
+    callbacks = [checkpoint_cb]
+    if es_monitor is not None:
+        callbacks.append(EarlyStopping(
+            monitor=es_monitor, mode="min",
+            patience=int(es_cfg.get("patience", 10)),
+            min_delta=float(es_cfg.get("min_delta", 1e-4)),
+        ))
+    if test_loader is not None:
+        callbacks.append(GraphEpochEvalCallback(test_loader, prefix="test", training_mode=training_mode))
 
     if trial is not None:
         from optuna.integration import PyTorchLightningPruningCallback
-        callbacks.append(PyTorchLightningPruningCallback(trial, monitor="val_loss"))
+        monitor_for_optuna = es_monitor or "train_loss"
+        callbacks.append(PyTorchLightningPruningCallback(trial, monitor=monitor_for_optuna))
 
     # -------------------------------------------------------------------------
     # Training
@@ -474,20 +605,37 @@ def run(cfg: dict, trial=None):
         logger=logger,
         enable_progress_bar=trial is None,
     )
-    trainer.fit(model, train_loader, val_loader)
+    if val_loader is not None:
+        trainer.fit(model, train_loader, val_loader)
+    else:
+        trainer.fit(model, train_loader)
 
     fig, _ = trainer.history.plot()
     fig.savefig(run_dir / "training_curves.png")
     plt.close(fig)
 
+    hparams_yaml = Path(trainer.logger.log_dir) / "hparams.yaml"
+    if hparams_yaml.exists():
+        hparams_yaml.unlink()
+
     cfg["training"]["actual_epochs"] = trainer.current_epoch + 1
     with open(run_dir / "config.yaml", "w") as f:
         yaml.dump(cfg, f, Dumper=_InlineListDumper, default_flow_style=False, sort_keys=False)
 
-    best_val_loss = checkpoint_cb.best_model_score.item() if checkpoint_cb.best_model_score is not None else float("inf")
     model_cls = VideoGraphClassifier if training_mode == "video" else dl.CategoricalClassifier
-    best_model = model_cls.load_from_checkpoint(checkpoint_cb.best_model_path) if checkpoint_cb.best_model_path else model
+    if best_model_cfg == "last":
+        best_model = model
+    elif checkpoint_cb.best_model_path:
+        best_model = model_cls.load_from_checkpoint(checkpoint_cb.best_model_path)
+    else:
+        best_model = model
 
-    evaluate_full_trajectories(best_model, val_dataset, display_labels, training_mode, run_dir)
+    best_val_loss = checkpoint_cb.best_model_score.item() if checkpoint_cb.best_model_score is not None else float("inf")
+
+    if val_dataset is not None:
+        evaluate_full_trajectories(best_model, val_dataset, display_labels, training_mode, run_dir / "val")
+
+    if test_dataset is not None:
+        evaluate_full_trajectories(best_model, test_dataset, display_labels, training_mode, run_dir / "test")
 
     return best_val_loss, run_dir, best_model, train_loader, val_loader, display_labels
