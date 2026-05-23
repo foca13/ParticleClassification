@@ -5,6 +5,8 @@ import torch
 import torch.nn as nn
 from deeplay import GlobalMeanPool
 
+from trajan.custom_models.cnn import _cnn_backbone
+
 
 class MagikMPM(dl.GraphToGlobalMPM):
     def __init__(
@@ -50,9 +52,9 @@ class ImageGraphConv(dl.GraphToGlobalMPM):
     out_activation : nn.Module or None
         Output activation (e.g. Softmax). Default: None.
     cnn_channels : Sequence[int]
-        Output channels for each conv block in the CNN branch.
-        One block = Conv2d → ReLU → MaxPool2d(2), except the last block
-        which uses AdaptiveAvgPool2d((1, 1)) instead.
+        First-conv output channels per block (same convention as SingleCropCNN).
+        Each block = Conv2d → BN → ReLU → Conv2d → BN → ReLU → MaxPool2d(2);
+        block output depth is ``cnn_channels[i] × 2``.
         Default: (8, 16, 32).
     kernel_size : int
         Kernel size for all conv layers. Default: 3.
@@ -80,28 +82,18 @@ class ImageGraphConv(dl.GraphToGlobalMPM):
             raise ValueError(f"fusion must be 'add' or 'cat', got {fusion!r}")
         self.fusion = fusion
 
-        padding = kernel_size // 2
-        layers: list[nn.Module] = []
-        in_ch = 1
-        for i, out_ch in enumerate(cnn_channels):
-            layers.append(nn.Conv2d(in_ch, out_ch, kernel_size=kernel_size, padding=padding))
-            layers.append(nn.ReLU())
-            if i < len(cnn_channels) - 1:
-                layers.append(nn.MaxPool2d(2))
-            else:
-                layers.append(nn.AdaptiveAvgPool2d((1, 1)))
-            in_ch = out_ch
-        layers.append(nn.Flatten())
-        self.convs = nn.Sequential(*layers)
-
-        self.cnn_proj = nn.Linear(cnn_channels[-1], hidden_features[0])
+        # Same double-conv + BN backbone as SingleCropCNN
+        self.convs, feat_dim = _cnn_backbone(cnn_channels, kernel_size=kernel_size)
+        self.cnn_pool = nn.AdaptiveAvgPool2d(1)
+        self.cnn_flat = nn.Flatten()
+        self.cnn_proj = nn.Linear(feat_dim, hidden_features[0])
 
         if fusion == "cat":
             self.fusion_proj = nn.Linear(2 * hidden_features[0], hidden_features[0])
 
     def forward(self, data, imgs):
         # imgs: (N_nodes, 1, H, W) — one crop per node
-        img_emb = self.cnn_proj(self.convs(imgs))   # (N_nodes, hidden_features[0])
+        img_emb = self.cnn_proj(self.cnn_flat(self.cnn_pool(self.convs(imgs))))  # (N_nodes, hidden_features[0])
 
         x = self.encoder(data)                       # Data with x.x: (N, hidden_dim)
 

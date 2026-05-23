@@ -3,6 +3,7 @@ data/
 runs/
 results/
 tmp/
+configs/splits
 
 # Python
 __pycache__/
