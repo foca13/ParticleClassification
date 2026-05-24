@@ -9,9 +9,12 @@ Usage
 -----
     python scripts/train_cnn.py --config configs/cnn.yaml
 """
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 import argparse
 from datetime import datetime
-from pathlib import Path
 
 import lightning as L
 import matplotlib.pyplot as plt
@@ -30,6 +33,7 @@ from trajan.custom_models.cnn import CropSequenceCNN, SingleCropCNN
 from trajan.data import TracksDataFrame
 from trajan.visualization import (plot_classification_report,
                                   plot_confusion_matrix,
+                                  plot_training_curves,
                                   save_classification_report)
 
 
@@ -362,27 +366,6 @@ def evaluate_crops(classifier: CropCNNClassifier, loader: DataLoader, display_la
 # Helpers
 # ---------------------------------------------------------------------------
 
-def plot_training_curves(metrics_csv: Path, run_dir: Path) -> None:
-    """Read CSVLogger metrics and save loss + accuracy training curves."""
-    df = pd.read_csv(metrics_csv)
-
-    fig, axes = plt.subplots(1, 2, figsize=(10, 4))
-
-    for ax, metric in zip(axes, ["loss", "acc"]):
-        for split in ["train", "val", "test"]:
-            col = f"{split}_{metric}"
-            if col in df.columns:
-                rows = df[["epoch", col]].dropna()
-                if not rows.empty:
-                    ax.plot(rows["epoch"], rows[col], label=split)
-        ax.set_xlabel("Epoch")
-        ax.set_title(metric.capitalize())
-        ax.legend()
-
-    fig.tight_layout()
-    fig.savefig(run_dir / "training_curves.png", dpi=150, bbox_inches="tight")
-    plt.close(fig)
-
 
 def print_split_summary(train_data, val_data=None, test_data=None) -> None:
     train_desc = train_data.describe_tracks(print_msg=False)
@@ -443,7 +426,7 @@ def run(cfg: dict) -> None:
 
     data.frame_rate = cfg["data"].get("frame_rate", None)
     desc = data.describe_tracks(print_msg=False)
-    display_labels = desc["particle_types"]
+    display_labels = sorted(desc["particle_types"])
     label_map = {name: i for i, name in enumerate(display_labels)}
 
     test_tracks_cfg = cfg["data"].get("test_tracks")

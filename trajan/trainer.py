@@ -11,17 +11,19 @@ import torch.nn as nn
 import yaml
 from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
 from lightning.pytorch.loggers import CSVLogger
-from sklearn.metrics import classification_report, confusion_matrix
 from torch_geometric.data import Batch
 from torch_geometric.loader import DataLoader
 from torchvision.transforms import Compose
 
+from trajan.custom_models.classifier import VideoGraphClassifier
+from trajan.custom_models.cnn import load_single_crop_cnn_from_checkpoint
 from trajan.custom_models.magik import MagikMPM, ImageGraphConv
 from trajan.data import TracksDataFrame
-from trajan.dataset import VelocityGraphDataset, PositionGraphDataset, CnnEmbedGraphDataset, _normalize_imgs
+from trajan.dataset import VelocityGraphDataset, PositionGraphDataset, CnnEmbedGraphDataset
+from trajan.evaluation import GraphEpochEvalCallback, evaluate, _save_eval, evaluate_full_trajectories
 from trajan.graph import VelocityGraphFromTrajectories, PositionGraphFromTrajectories
 from trajan.transforms import RandomFlip, RandomRotation
-from trajan.visualization import plot_confusion_matrix, plot_classification_report, save_classification_report
+from trajan.visualization import plot_training_curves
 
 
 def _collate_video(batch):
@@ -29,63 +31,8 @@ def _collate_video(batch):
     return Batch.from_data_list(list(graphs)), torch.cat(imgs_list, dim=0)
 
 
-class VideoGraphClassifier(dl.CategoricalClassifier):
-    """CategoricalClassifier adapted for (graph, imgs) batches."""
-
-    def forward(self, graph, imgs):
-        return self.model(graph, imgs)
-
-    def training_step(self, batch, _):
-        graph, imgs = batch
-        self._current_batch_size = graph.num_graphs
-        y_hat = self(graph, imgs)
-        loss = self.compute_loss(y_hat, graph.y)
-        self.log("train_loss", loss, on_step=True, on_epoch=True, prog_bar=True, logger=True)
-        self.log_metrics("train", y_hat, graph.y, on_step=True, on_epoch=True, prog_bar=True, logger=True)
-        return loss
-
-    def validation_step(self, batch, _):
-        graph, imgs = batch
-        self._current_batch_size = graph.num_graphs
-        y_hat = self(graph, imgs)
-        loss = self.compute_loss(y_hat, graph.y)
-        self.log("val_loss", loss, on_step=True, on_epoch=True, prog_bar=True, logger=True)
-        self.log_metrics("val", y_hat, graph.y, on_step=True, on_epoch=True, prog_bar=True, logger=True)
-
-
-class GraphEpochEvalCallback(L.Callback):
-    """Log loss and accuracy on a held-out graph loader at the end of every epoch."""
-
-    def __init__(self, loader, prefix: str = "test", training_mode: str = "graph") -> None:
-        self.loader = loader
-        self.prefix = prefix
-        self.training_mode = training_mode
-
-    def on_train_epoch_end(self, trainer: L.Trainer, pl_module: L.LightningModule) -> None:
-        pl_module.eval()
-        total_loss, correct, total_n = 0.0, 0, 0
-        with torch.no_grad():
-            for batch in self.loader:
-                if self.training_mode == "video":
-                    graph, imgs = batch
-                    y_hat = pl_module(graph, imgs)
-                    y = graph.y
-                else:
-                    y_hat = pl_module(batch)
-                    y = batch.y
-                loss = pl_module.compute_loss(y_hat, y)
-                bs = y.size(0)
-                total_loss += loss.item() * bs
-                correct += (y_hat.argmax(dim=1) == y).sum().item()
-                total_n += bs
-        pl_module.train()
-        if total_n > 0:
-            pl_module.log(f"{self.prefix}_loss", total_loss / total_n, prog_bar=True, on_step=False, on_epoch=True)
-            pl_module.log(f"{self.prefix}_acc",  correct / total_n,     prog_bar=True, on_step=False, on_epoch=True)
-
-
 def check_val_coverage(dataset, num_classes: int, display_labels: list) -> None:
-    """Raise ValueError if any class has no validation trajectories"""
+    """Raise ValueError if any class has no validation trajectories."""
     present = {int(g.graph_label.item()) for g in dataset.graph_dataset}
     missing = set(range(num_classes)) - present
     if missing:
@@ -149,118 +96,6 @@ def build_run_id() -> str:
     return datetime.now().strftime("%Y%m%d_%H%M%S")
 
 
-def evaluate_full_trajectories(model, val_dataset, display_labels, training_mode, out_dir):
-    """Run inference on complete trajectories without subgraph sampling.
-
-    Each trajectory in ``val_dataset.graph_dataset`` is processed in full and
-    passed through the model as a single-graph batch. Results are written to
-    ``out_dir`` as CSV files and a confusion-matrix heatmap.
-
-    Parameters
-    ----------
-    model : dl.CategoricalClassifier
-        Trained model.
-    val_dataset : _GraphDatasetBase
-        Dataset (provides ``graph_dataset``, ``_process_subgraph``,
-        and optionally ``crops``).
-    display_labels : list[str]
-        Class names in label order.
-    training_mode : str
-        ``"video"`` or ``"graph"``.
-    out_dir : Path
-        Directory where result files are saved.
-    """
-    model.eval()
-    truth, preds = [], []
-
-    with torch.no_grad():
-        for graph in val_dataset.graph_dataset:
-            processed = val_dataset._process_subgraph(graph.clone())
-            batch = Batch.from_data_list([processed])
-
-            if training_mode == "video":
-                imgs = val_dataset.crops[graph.crop_idx]
-                imgs = _normalize_imgs(imgs)
-                y_hat = model(batch, imgs)
-            else:
-                y_hat = model(batch)
-
-            preds.append(torch.argmax(y_hat, dim=1).item())
-            truth.append(graph.graph_label.item())
-
-    truth = np.array(truth)
-    preds = np.array(preds)
-
-    report = classification_report(truth, preds, target_names=display_labels, output_dict=True)
-    report_df = pd.DataFrame(report).T.round(2)
-
-    cm = confusion_matrix(truth, preds)
-    cm_df = pd.DataFrame(cm, index=display_labels, columns=display_labels)
-
-    out_dir.mkdir(exist_ok=True)
-
-    save_classification_report(report_df, out_dir / "full_traj_report.csv")
-    cm_df.to_csv(out_dir / "full_traj_confusion_matrix.csv")
-
-    fig = plot_confusion_matrix(cm_df, display_labels)
-    fig.savefig(out_dir / "full_traj_confusion_matrix.png")
-    plt.close(fig)
-
-    fig = plot_classification_report(report_df)
-    fig.savefig(out_dir / "full_traj_report.png")
-    plt.close(fig)
-
-    print(f"\nFull-trajectory results ({out_dir.name}):")
-    print(report_df.to_string())
-
-    return report_df, cm_df
-
-
-def evaluate(model, val_loader, display_labels, mode="graph"):
-    """Run inference and return classification metrics.
-
-    Parameters
-    ----------
-    model : dl.CategoricalClassifier or VideoGraphClassifier
-        Trained model to evaluate.
-    val_loader : DataLoader
-        Validation data loader.
-    display_labels : list[str]
-        Class names in the order used by the model's output logits.
-    mode : str
-        ``"graph"`` for trajectory-only model, ``"video"`` for image+graph model.
-
-    Returns
-    -------
-    tuple[pd.DataFrame, pd.DataFrame]
-        report_df : classification report with precision/recall/f1 per class.
-        cm_df : confusion matrix with class names as index and columns.
-    """
-    model.eval()
-    truth, preds = [], []
-    with torch.no_grad():
-        for batch in val_loader:
-            if mode == "video":
-                graph, imgs = batch
-                y_pred = torch.argmax(model(graph, imgs), dim=1)
-                truth.append(graph.y)
-            else:
-                y_pred = torch.argmax(model(batch), dim=1)
-                truth.append(batch.y)
-            preds.append(y_pred)
-
-    truth = torch.concat(truth).numpy()
-    preds = torch.concat(preds).numpy()
-
-    report = classification_report(truth, preds, target_names=display_labels, output_dict=True)
-    report_df = pd.DataFrame(report).T.round(2)
-
-    cm = confusion_matrix(truth, preds)
-    cm_df = pd.DataFrame(cm, index=display_labels, columns=display_labels)
-
-    return report_df, cm_df
-
-
 def run(cfg: dict, trial=None):
     """Train a model from a config dictionary.
 
@@ -273,8 +108,8 @@ def run(cfg: dict, trial=None):
 
     Returns
     -------
-    tuple[float, Path, dl.CategoricalClassifier, DataLoader, DataLoader, list[str]]
-        best_val_loss, run_dir, best_model, train_loader, val_loader, display_labels.
+    tuple[float, Path, dl.CategoricalClassifier, list[str]]
+        best_val_loss, run_dir, best_model, display_labels.
     """
     L.seed_everything(cfg["seed"])
 
@@ -299,12 +134,18 @@ def run(cfg: dict, trial=None):
     if training_mode in ("video", "cnn_embed"):
         data, crops = TracksDataFrame.load_npz(cfg["data"]["video_path"])
         data.frame_rate = frame_rate
+    elif cfg["data"].get("video_path"):
+        data, _ = TracksDataFrame.load_npz(cfg["data"]["video_path"])
+        data.frame_rate = frame_rate
+        crops = None
     else:
         data = pd.read_csv(cfg["data"]["path"], skiprows=1)
         data = TracksDataFrame(data, frame_rate=frame_rate)
+        crops = None
 
     data_description = data.describe_tracks()
     display_labels = data_description["particle_types"]
+    cfg["data"]["label_order"] = list(display_labels)
 
     test_tracks_cfg = cfg["data"].get("test_tracks")
     if test_tracks_cfg is not None:
@@ -352,16 +193,14 @@ def run(cfg: dict, trial=None):
             train_data, max_frame_gap, frame_rate=frame_rate
         )
 
-    train_graphs = graph_builder(train_data, target_column="type", split_tracks=True)
-    val_graphs = graph_builder(val_data, target_column="type", split_tracks=True) if val_data is not None else []
+    train_graphs = graph_builder(train_data, target_column="type", split_tracks=True, label_order=display_labels)
+    val_graphs = graph_builder(val_data, target_column="type", split_tracks=True, label_order=display_labels) if val_data is not None else []
 
     # -------------------------------------------------------------------------
     # Datasets
     # -------------------------------------------------------------------------
     _rot, _flip = RandomRotation(), RandomFlip()
     if training_mode == "video":
-        # Compose doesn't forward the imgs arg; chain transforms manually so
-        # graph and crops are rotated/flipped with the same random parameters.
         def transform(graph, imgs=None):
             graph, imgs = _rot(graph, imgs)
             graph, imgs = _flip(graph, imgs)
@@ -371,7 +210,7 @@ def run(cfg: dict, trial=None):
 
     dm = cfg["training"]["dataset_size_multiplier"]
     train_dataset_size = int(dm * sum(len(g.x) for g in train_graphs) / np.mean(Dt_range))
-    val_dataset_size = 5 * int(dm * sum(len(g.x) for g in val_graphs) / np.mean(Dt_range)) if val_graphs else 0
+    val_dataset_size = 5 * int(sum(len(g.x) for g in val_graphs) / np.mean(Dt_range)) if val_graphs else 0
 
     cnn_ckpt = None
     if training_mode == "cnn_embed":
@@ -422,12 +261,9 @@ def run(cfg: dict, trial=None):
     if val_dataset is not None:
         check_val_coverage(val_dataset, cfg["model"]["num_classes"], display_labels)
 
-    # Build test dataset (if test_tracks configured).
-    # evaluate_full_trajectories iterates graph_dataset directly (ignores dataset_size),
-    # but we also need a loader for per-epoch test monitoring.
     if test_data is not None:
-        test_graphs = graph_builder(test_data, target_column="type", split_tracks=True)
-        test_dataset_size = 5 * int(dm * sum(len(g.x) for g in test_graphs) / np.mean(Dt_range)) if test_graphs else 1
+        test_graphs = graph_builder(test_data, target_column="type", split_tracks=True, label_order=display_labels)
+        test_dataset_size = 5 * int(sum(len(g.x) for g in test_graphs) / np.mean(Dt_range)) if test_graphs else 1
         if training_mode == "cnn_embed":
             test_dataset = CnnEmbedGraphDataset(
                 test_graphs, Dt_range, test_dataset_size,
@@ -449,7 +285,7 @@ def run(cfg: dict, trial=None):
 
     example_graph = train_dataset[0]
     if training_mode == "video":
-        example_graph = example_graph[0]  # (graph, imgs) tuple
+        example_graph = example_graph[0]
     num_extra_features = example_graph.graph_features.shape[-1]
 
     if training_mode == "video":
@@ -461,7 +297,7 @@ def run(cfg: dict, trial=None):
             val_dataset, batch_size=cfg["training"]["val_batch_size"],
             collate_fn=_collate_video,
         ) if val_dataset is not None else None
-    else:  # "graph" or "cnn_embed"
+    else:
         train_loader = DataLoader(
             train_dataset, batch_size=cfg["training"]["batch_size"],
             shuffle=True, num_workers=0,
@@ -507,6 +343,13 @@ def run(cfg: dict, trial=None):
         )
         inner_model.head.configure(in_features=encoder_dimension + num_extra_features, out_features=num_classes)
         inner_model = inner_model.create()
+
+        pretrained_ckpt = cnn_cfg.get("pretrained_checkpoint")
+        if pretrained_ckpt:
+            pretrained_cnn = load_single_crop_cnn_from_checkpoint(pretrained_ckpt)
+            inner_model.convs.load_state_dict(pretrained_cnn.backbone.state_dict())
+            print(f"  Loaded pretrained CNN backbone from: {pretrained_ckpt}")
+
         loss_fn = nn.CrossEntropyLoss()
         model = VideoGraphClassifier(
             model=inner_model,
@@ -562,7 +405,6 @@ def run(cfg: dict, trial=None):
     # -------------------------------------------------------------------------
     # Callbacks and logger
     # -------------------------------------------------------------------------
-    # Resolve early-stopping config (support both nested and legacy flat keys).
     es_cfg = cfg["training"].get("early_stopping") or {}
     if not es_cfg and "patience" in cfg["training"]:
         es_cfg = {
@@ -570,11 +412,9 @@ def run(cfg: dict, trial=None):
             "patience": cfg["training"]["patience"],
             "min_delta": cfg["training"].get("min_delta", 1e-4),
         }
-    es_monitor = es_cfg.get("monitor")   # None = disabled
+    es_monitor = es_cfg.get("monitor")
     best_model_cfg = cfg["training"].get("best_model", "checkpoint")
 
-    # When monitor is set, always save the best checkpoint regardless of best_model.
-    # best_model only controls which model is used for evaluation at the end.
     if es_monitor is not None:
         checkpoint_cb = ModelCheckpoint(dirpath=run_dir, monitor=es_monitor, mode="min", save_top_k=1, save_last=True)
     else:
@@ -610,9 +450,9 @@ def run(cfg: dict, trial=None):
     else:
         trainer.fit(model, train_loader)
 
-    fig, _ = trainer.history.plot()
-    fig.savefig(run_dir / "training_curves.png")
-    plt.close(fig)
+    metrics_csv = Path(trainer.logger.log_dir) / "metrics.csv"
+    if metrics_csv.exists():
+        plot_training_curves(metrics_csv, run_dir)
 
     hparams_yaml = Path(trainer.logger.log_dir) / "hparams.yaml"
     if hparams_yaml.exists():
@@ -632,10 +472,20 @@ def run(cfg: dict, trial=None):
 
     best_val_loss = checkpoint_cb.best_model_score.item() if checkpoint_cb.best_model_score is not None else float("inf")
 
-    if val_dataset is not None:
-        evaluate_full_trajectories(best_model, val_dataset, display_labels, training_mode, run_dir / "val")
+    # ── Post-training evaluation ──────────────────────────────────────────────
+    _save_eval(best_model, train_loader, display_labels, training_mode,
+               run_dir / "train", tag="subgraph-sampled")
 
-    if test_dataset is not None:
-        evaluate_full_trajectories(best_model, test_dataset, display_labels, training_mode, run_dir / "test")
+    for split_name, split_loader, split_dataset in [
+        ("val",  val_loader,  val_dataset),
+        ("test", test_loader, test_dataset),
+    ]:
+        if split_dataset is None:
+            continue
+        split_dir = run_dir / split_name
+        _save_eval(best_model, split_loader, display_labels, training_mode,
+                   split_dir, tag="subgraph-sampled")
+        evaluate_full_trajectories(best_model, split_dataset, display_labels,
+                                   training_mode, split_dir)
 
-    return best_val_loss, run_dir, best_model, train_loader, val_loader, display_labels
+    return best_val_loss, run_dir, best_model, display_labels

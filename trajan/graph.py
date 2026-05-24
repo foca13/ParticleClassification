@@ -310,6 +310,7 @@ class VelocityGraphFromTrajectories:
         df: pd.DataFrame,
         target_column: Optional[str] = None,
         split_tracks: bool = True,
+        label_order: Optional[list] = None,
     ) -> list[Data]:
         """Build a list of PyG Data objects from a TracksDataFrame.
 
@@ -328,6 +329,9 @@ class VelocityGraphFromTrajectories:
             If True, edges are only created within trajectories and the result
             is split into connected components (one per trajectory).
             Default is True.
+        label_order : list, optional
+            Explicit category order for integer encoding of target_column.
+            Defaults to alphabetical order if None.
 
         Returns
         -------
@@ -344,7 +348,8 @@ class VelocityGraphFromTrajectories:
 
         if target_column is not None:
             df = df.copy()
-            df["target"] = pd.Categorical(df[target_column]).codes
+            cats = label_order if label_order is not None else sorted(df[target_column].unique())
+            df["target"] = pd.Categorical(df[target_column], categories=cats).codes
 
         for current_video in df["set"].unique():
             df_video = df[df["set"] == current_video]
@@ -546,13 +551,15 @@ class PositionGraphFromTrajectories:
         df: pd.DataFrame,
         target_column: Optional[str] = None,
         split_tracks: bool = True,
+        label_order: Optional[list] = None,
     ) -> list[Data]:
         """Build position-node graphs from a TracksDataFrame."""
         graph_dataset = []
 
         if target_column is not None:
             df = df.copy()
-            df["target"] = pd.Categorical(df[target_column]).codes
+            cats = label_order if label_order is not None else sorted(df[target_column].unique())
+            df["target"] = pd.Categorical(df[target_column], categories=cats).codes
 
         for current_video in df["set"].unique():
             df_video = df[df["set"] == current_video].sort_values("frame").reset_index(drop=True)

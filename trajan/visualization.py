@@ -7,6 +7,44 @@ from sklearn.metrics import ConfusionMatrixDisplay
 from pathlib import Path
 
 
+def plot_training_curves(metrics_csv: Path, run_dir: Path) -> None:
+    """Read CSVLogger metrics.csv and save loss + accuracy training curves.
+
+    Handles both plain column names (train_loss, train_acc — CNN trainer) and
+    deeplay epoch-suffixed names (train_loss_epoch, trainMulticlassAccuracy_epoch —
+    GNN trainer). Test curves logged via pl_module.log() are included automatically.
+    """
+    df = pd.read_csv(metrics_csv)
+
+    _LOSS_COLS = {
+        "train": ["train_loss", "train_loss_epoch"],
+        "val":   ["val_loss",   "val_loss_epoch"],
+        "test":  ["test_loss"],
+    }
+    _ACC_COLS = {
+        "train": ["train_acc", "trainMulticlassAccuracy_epoch"],
+        "val":   ["val_acc",   "valMulticlassAccuracy_epoch"],
+        "test":  ["test_acc"],
+    }
+
+    fig, axes = plt.subplots(1, 2, figsize=(10, 4))
+    for ax, (title, col_map) in zip(axes, [("Loss", _LOSS_COLS), ("Accuracy", _ACC_COLS)]):
+        for split, candidates in col_map.items():
+            col = next((c for c in candidates if c in df.columns), None)
+            if col is None:
+                continue
+            rows = df[["epoch", col]].dropna()
+            if not rows.empty:
+                ax.plot(rows["epoch"], rows[col], label=split)
+        ax.set_xlabel("Epoch")
+        ax.set_title(title)
+        ax.legend()
+
+    fig.tight_layout()
+    fig.savefig(run_dir / "training_curves.png", dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+
 def plot_confusion_matrix(cm_df: pd.DataFrame, display_labels: list) -> plt.Figure:
     """Plot raw and normalized confusion matrices side by side.
 

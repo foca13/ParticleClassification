@@ -24,7 +24,7 @@ from PIL import Image, ImageDraw, ImageTk
 from trajan.data import parse_particle_tree
 
 HAND_CURSOR = "pointinghand" if sys.platform == "darwin" else "hand2"
-SPACING = 0.1435
+SPACING = 0.036
 
 
 # ---------------------------------------------------------------------------
@@ -245,6 +245,10 @@ class SPTViewer(tk.Tk):
                                        fg="#888", font=self.option_add)
         self._spacing_label.pack(side="right", padx=10)
 
+        self._tracks_label = tk.Label(top, text="particles: —", bg="#1e1e1e",
+                                      fg="#888", font=self.option_add)
+        self._tracks_label.pack(side="right", padx=10)
+
         # Canvas
         self._canvas = tk.Canvas(self, width=self.CANVAS_W, height=self.CANVAS_H,
                                  bg="#141414", highlightthickness=0)
@@ -349,7 +353,10 @@ class SPTViewer(tk.Tk):
             self._spacing_label.config(text=f"spacing: {self.spacing:.4f}")
 
             # Clear any previously loaded tracks — they belong to the old video.
-            self._update_file_label(tif=Path(path).name)
+            self.tracks = []
+            self._dets_by_frame = {}
+            self._tracks_label.config(text="particles: —")
+            self._update_file_label(tif=Path(path).name, xml="")
 
             n_channels = self.video.shape[-1]
             ch_str = f", {n_channels} ch" if n_channels > 1 else ""
@@ -395,6 +402,7 @@ class SPTViewer(tk.Tk):
                     t, x, y = det
                     self._dets_by_frame.setdefault(int(t), []).append((x, y))
             self._update_file_label(xml=Path(path).name)
+            self._tracks_label.config(text=f"particles: {len(self.tracks)}")
             self._set_status(f"Loaded {Path(path).name} — {len(self.tracks)} tracks")
             self._refresh_frame()
         except Exception as e:
