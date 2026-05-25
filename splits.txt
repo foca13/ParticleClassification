@@ -13,10 +13,10 @@ late endosome splits:
 0, 4, 9, 10 -> total test tracks: 134, total test len: 11026
 2, 5, 9, 11 -> total test tracks: 75, total test len: 14163
 2, 4, 6, 12 -> total test tracks: 33, total test len: 2360
-3, 5, 7, 15 -> total test tracks: 31, total test len: 5688
+3, 5, 7, 15 -> total test tracks: 21, total test len: 5230
 1, 13, 14 -> total test tracks: 52, total test len: 7797
-8, 11, 14 -> total test tracks: 
-1, 10, 15 -> total test tracks: 
+8, 11, 14 -> total test tracks: 61, total test len: 9887
+1, 10, 15 -> total test tracks: 104, total test len: 8360
 total endosome tracks: 354
 total endosome len: 47881
 
@@ -24,21 +24,25 @@ golgi splits:
 22 -> total test tracks: 46, total test len: 7348
 23 -> total test tracks: 34, total test len: 4902
 18, 19, 21 -> total test tracks: 14, total test len: 1514
-17, 20, 21 -> total test tracks: 11, total test len: 1314
+17, 20, 21 -> total test tracks: 12, total test len: 1314
 17, 19, 20 -> total test tracks: 12, total test len: 1200
-18, 20, 21 -> total test tracks: 15, total test len: 1600
+18, 20, 21 -> total test tracks: 15, total test len: 1614
+19, 23 -> total test tracks: 37, total test len: 5202
+18, 22 -> total test tracks: 54, total test len: 8148
 total golgi tracks: 103
 total golgi len: 14664
 
 postgolgi splits:
 31 -> total test tracks: 53, total test len: 8896
-24, 26, 29 -> total test tracks: 16, total test len: 1766
+24, 26, 29 -> total test tracks: 16, total test len: 1374
 24, 28, 29 -> total test tracks: 15, total test len: 1309
 25, 30, 33 -> total test tracks: 14, total test len: 1251
 26, 28, 30 -> total test tracks: 7, total test len: 655
 27, 32 -> total test tracks: 35, total test len: 4800
+28, 31 -> total test tracks: 55, total test len: 9092
+24, 32 -> total test tracks: 42, total test len: 5332
 total postgolgi tracks: 120
-total postgolgi len: 16574
+total postgolgi len: 16517
 
 
 late_endosome
