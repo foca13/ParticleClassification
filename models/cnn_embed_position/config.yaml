@@ -1,0 +1,36 @@
+seed: 42
+output_dir: runs/cnn_embed_velocity_split_8
+data:
+  frame_rate: 10
+  mode: cnn_embed
+  video_path: data/cytoplasmic/video_crops/video_crops_20.npz
+  test_tracks:
+    late_endosome: [1, 10, 15]
+    golgi: [18, 22]
+    postgolgitoendosome: [24, 32]
+  val_size: 0.0
+  label_order: [golgi, late_endosome, postgolgitoendosome]
+graph:
+  node_features: position
+  max_frame_gap: 3
+  Dt_range: [30, 120]
+  connectivity_radius: 0.7000000000000001
+  cnn_embed:
+    checkpoint: models/cnn_embed_position/pretrained_cnn_model/cnn.ckpt
+model:
+  encoder_dimension: 96
+  num_blocks: 4
+  num_classes: 3
+training:
+  lr: 0.0001
+  weight_decay: 0.0005
+  batch_size: 16
+  val_batch_size: 256
+  num_epochs: 40
+  sample_balanced: true
+  weighted_loss: false
+  dataset_size_multiplier: 3
+  early_stopping:
+    monitor: null
+  best_model: last
+  actual_epochs: 41
