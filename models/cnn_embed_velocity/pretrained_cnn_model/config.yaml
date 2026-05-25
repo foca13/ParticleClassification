@@ -1,0 +1,30 @@
+seed: 42
+output_dir: runs/cnn_split_3
+data:
+  video_path: data/cytoplasmic/video_crops/video_crops_20.npz
+  frame_rate: 10
+  mode: crop
+  min_length: 5
+  max_crops_per_traj: 30
+  test_tracks:
+    late_endosome: [0, 4, 9, 10]
+    golgi: [18, 20, 21]
+    postgolgitoendosome: [24, 28, 29]
+  val_size: 0.0
+  label_order: [late_endosome, golgi, postgolgitoendosome]
+model:
+  channels: [16, 32]
+  embed_dim: 128
+  dropout: 0.3
+training:
+  lr: 0.001
+  weight_decay: 0.0001
+  batch_size: 32
+  num_epochs: 40
+  weighted_loss: true
+  early_stopping:
+    monitor: train_loss
+    patience: 20
+    min_delta: 0.0001
+  best_model: last
+  actual_epochs: 41
