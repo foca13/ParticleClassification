@@ -22,6 +22,9 @@ Usage
 
     # Resume from split 3, starting from CNN-embed position (CNN already done for split 3+)
     python scripts/train_all_splits.py --from-split 3 --from-model position
+
+    # Only splits 1–4, all models
+    python scripts/train_all_splits.py --to-split 4
 """
 import argparse
 import subprocess
@@ -348,6 +351,10 @@ def main() -> None:
         help=f"resume from split N (1-{len(SPLITS)}); earlier splits are skipped (default: 1)",
     )
     parser.add_argument(
+        "--to-split", type=int, default=len(SPLITS), metavar="N",
+        help=f"stop after split N, inclusive (1-{len(SPLITS)}); default: {len(SPLITS)}",
+    )
+    parser.add_argument(
         "--from-model", choices=MODEL_ORDER, default="cnn",
         help="skip all models before this one, applied to every split in the range (default: cnn)",
     )
@@ -371,8 +378,8 @@ def main() -> None:
     with open(log_path, "a") as log:
         _log(f"{'='*60}", log)
         _log(
-            f"Starting: splits {args.from_split}–{len(SPLITS)}, "
-            f"from model '{args.from_model}'",
+            f"Starting: splits {args.from_split}–{args.to_split}, "
+            f"models '{args.from_model}'–'{args.to_model}'",
             log,
         )
         _log(f"{'='*60}", log)
@@ -381,6 +388,8 @@ def main() -> None:
             n = i + 1
             if n < args.from_split:
                 continue
+            if n > args.to_split:
+                break
 
             _log(f"\n{'─'*60}", log)
             _log(f"Split {n}/{len(SPLITS)}", log)
