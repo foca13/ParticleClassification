@@ -21,7 +21,7 @@ Usage
     python scripts/train_all_splits.py --from-split 3
 
     # Resume from split 3, starting from CNN-embed position (CNN already done for split 3+)
-    python scripts/train_all_splits.py --from-split 3 --from-model position
+    python scripts/train_all_splits.py --from-split 3 --from-model embed_position
 
     # Only splits 1–4, all models
     python scripts/train_all_splits.py --to-split 4
@@ -84,7 +84,7 @@ SPLITS = [
 VIDEO_PATH = "data/cytoplasmic/video_crops/video_crops_20.npz"
 
 # Model order used for --from-model resumption
-MODEL_ORDER = ["cnn", "position", "velocity", "graph_position", "graph_velocity", "e2e", "e2e_pretrained", "cnn_trajectory"]
+MODEL_ORDER = ["graph_position", "graph_velocity", "cnn", "embed_position", "embed_velocity", "e2e_position", "e2e_velocity", "e2e_pretrained_position", "e2e_pretrained_velocity", "cnn_trajectory"]
 
 
 # ---------------------------------------------------------------------------
@@ -207,7 +207,7 @@ def _graph_cfg(split_idx: int, split: dict, node_features: str) -> dict:
 def _e2e_cfg(split_idx: int, split: dict) -> dict:
     return {
         "seed": 42,
-        "output_dir": f"runs/e2e_split_{split_idx + 1}",
+        "output_dir": f"runs/e2e_velocity_split_{split_idx + 1}",
         "data": {
             "video_path": VIDEO_PATH,
             "frame_rate": 10,
@@ -245,10 +245,24 @@ def _e2e_cfg(split_idx: int, split: dict) -> dict:
     }
 
 
-def _e2e_pretrained_cfg(split_idx: int, split: dict, cnn_checkpoint: Path) -> dict:
+def _e2e_pretrained_velocity_cfg(split_idx: int, split: dict, cnn_checkpoint: Path) -> dict:
     cfg = _e2e_cfg(split_idx, split)
     cfg["output_dir"] = f"runs/e2e_pretrained_split_{split_idx + 1}"
     cfg["model"]["cnn"]["pretrained_checkpoint"] = str(cnn_checkpoint)
+    return cfg
+
+
+def _e2e_pretrained_position_cfg(split_idx: int, split: dict, cnn_checkpoint: Path) -> dict:
+    cfg = _e2e_position_cfg(split_idx, split)
+    cfg["output_dir"] = f"runs/e2e_pretrained_position_split_{split_idx + 1}"
+    cfg["model"]["cnn"]["pretrained_checkpoint"] = str(cnn_checkpoint)
+    return cfg
+
+
+def _e2e_position_cfg(split_idx: int, split: dict) -> dict:
+    cfg = _e2e_cfg(split_idx, split)
+    cfg["output_dir"] = f"runs/e2e_position_split_{split_idx + 1}"
+    cfg["graph"]["node_features"] = "position"
     return cfg
 
 
@@ -400,7 +414,10 @@ def main() -> None:
             cnn_cfg_path = configs_dir / f"cnn_split_{n}.yaml"
 
             # ── CNN ──────────────────────────────────────────────────────────
-            need_cnn_ckpt = not _skip("position") or not _skip("velocity") or not _skip("e2e_pretrained")
+            need_cnn_ckpt = (
+                not _skip("embed_position") or not _skip("embed_velocity")
+                or not _skip("e2e_pretrained_velocity") or not _skip("e2e_pretrained_position")
+            )
             if not _skip("cnn"):
                 _save_cfg(_cnn_cfg(i, split), cnn_cfg_path)
                 _log(f"[{n}/{total}] CNN training — {cnn_cfg_path}", log)
@@ -414,8 +431,8 @@ def main() -> None:
                 cnn_ckpt = None
 
             # ── CNN-embed GNN ─────────────────────────────────────────────────
-            for node_features in ["position", "velocity"]:
-                if _skip(node_features):
+            for model_key, node_features in [("embed_position", "position"), ("embed_velocity", "velocity")]:
+                if _skip(model_key):
                     continue
                 gnn_cfg_path = configs_dir / f"cnn_embed_{node_features}_split_{n}.yaml"
                 _save_cfg(_gnn_cfg(i, split, node_features, cnn_ckpt), gnn_cfg_path)
@@ -433,21 +450,37 @@ def main() -> None:
                 _run("scripts/train.py", graph_cfg_path)
                 _log(f"[{n}/{total}] Graph ({node_features}) done.", log)
 
-            # ── End-to-end CNN+graph (from scratch) ──────────────────────────
-            if not _skip("e2e"):
-                e2e_cfg_path = configs_dir / f"e2e_split_{n}.yaml"
-                _save_cfg(_e2e_cfg(i, split), e2e_cfg_path)
-                _log(f"[{n}/{total}] End-to-end — {e2e_cfg_path}", log)
-                _run("scripts/train.py", e2e_cfg_path)
-                _log(f"[{n}/{total}] End-to-end done.", log)
+            # ── End-to-end CNN+graph velocity (from scratch) ─────────────────
+            if not _skip("e2e_velocity"):
+                e2e_vel_cfg_path = configs_dir / f"e2e_velocity_split_{n}.yaml"
+                _save_cfg(_e2e_cfg(i, split), e2e_vel_cfg_path)
+                _log(f"[{n}/{total}] End-to-end (velocity) — {e2e_vel_cfg_path}", log)
+                _run("scripts/train.py", e2e_vel_cfg_path)
+                _log(f"[{n}/{total}] End-to-end (velocity) done.", log)
 
-            # ── End-to-end CNN+graph (pretrained CNN backbone) ────────────────
-            if not _skip("e2e_pretrained"):
-                e2e_pre_cfg_path = configs_dir / f"e2e_pretrained_split_{n}.yaml"
-                _save_cfg(_e2e_pretrained_cfg(i, split, cnn_ckpt), e2e_pre_cfg_path)
-                _log(f"[{n}/{total}] End-to-end (pretrained CNN) — {e2e_pre_cfg_path}", log)
-                _run("scripts/train.py", e2e_pre_cfg_path)
-                _log(f"[{n}/{total}] End-to-end (pretrained CNN) done.", log)
+            # ── End-to-end CNN+graph position (from scratch) ──────────────────
+            if not _skip("e2e_position"):
+                e2e_pos_cfg_path = configs_dir / f"e2e_position_split_{n}.yaml"
+                _save_cfg(_e2e_position_cfg(i, split), e2e_pos_cfg_path)
+                _log(f"[{n}/{total}] End-to-end (position) — {e2e_pos_cfg_path}", log)
+                _run("scripts/train.py", e2e_pos_cfg_path)
+                _log(f"[{n}/{total}] End-to-end (position) done.", log)
+
+            # ── End-to-end CNN+graph (pretrained CNN backbone, velocity) ─────
+            if not _skip("e2e_pretrained_velocity"):
+                e2e_pre_vel_cfg_path = configs_dir / f"e2e_pretrained_velocity_split_{n}.yaml"
+                _save_cfg(_e2e_pretrained_velocity_cfg(i, split, cnn_ckpt), e2e_pre_vel_cfg_path)
+                _log(f"[{n}/{total}] End-to-end (pretrained CNN, velocity) — {e2e_pre_vel_cfg_path}", log)
+                _run("scripts/train.py", e2e_pre_vel_cfg_path)
+                _log(f"[{n}/{total}] End-to-end (pretrained CNN, velocity) done.", log)
+
+            # ── End-to-end CNN+graph (pretrained CNN backbone, position) ─────
+            if not _skip("e2e_pretrained_position"):
+                e2e_pre_pos_cfg_path = configs_dir / f"e2e_pretrained_position_split_{n}.yaml"
+                _save_cfg(_e2e_pretrained_position_cfg(i, split, cnn_ckpt), e2e_pre_pos_cfg_path)
+                _log(f"[{n}/{total}] End-to-end (pretrained CNN, position) — {e2e_pre_pos_cfg_path}", log)
+                _run("scripts/train.py", e2e_pre_pos_cfg_path)
+                _log(f"[{n}/{total}] End-to-end (pretrained CNN, position) done.", log)
 
             # ── Trajectory-level CNN ──────────────────────────────────────────
             if not _skip("cnn_trajectory"):
@@ -458,7 +491,7 @@ def main() -> None:
                 _log(f"[{n}/{total}] CNN (trajectory) done.", log)
 
         _log(f"\n{'='*60}", log)
-        _log(f"All {len(SPLITS) * len(MODEL_ORDER)} training runs complete.", log)
+        _log(f"All {len(SPLITS)} × {len(MODEL_ORDER)} = {len(SPLITS) * len(MODEL_ORDER)} training runs complete.", log)
         _log(f"{'='*60}", log)
 
 

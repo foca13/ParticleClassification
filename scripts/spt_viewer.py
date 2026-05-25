@@ -45,14 +45,26 @@ def load_video(path: str) -> tuple[np.ndarray, float]:
     Returns
     -------
     tuple[np.ndarray, float]
-        Array of shape (T, H, W, C) and pixel spacing in physical units.
-        Spacing defaults to 1.0 if not found in metadata.
+        Array of shape (T, H, W, C) and pixel spacing in physical units (µm/pixel).
+        Spacing is read from imagej_metadata["spacing"], then from the TIFF
+        XResolution tag, and finally falls back to the hard-coded default.
     """
     with tifffile.TiffFile(path) as tif:
         video = tif.asarray()
         spacing = SPACING
         if tif.is_imagej and tif.imagej_metadata:
-            spacing = tif.imagej_metadata.get("spacing", SPACING)
+            if "spacing" in tif.imagej_metadata:
+                spacing = float(tif.imagej_metadata["spacing"])
+            else:
+                # Fallback: infer pixel size from TIFF XResolution tag.
+                # Works when the image was calibrated in Fiji/ImageJ and the
+                # unit stored in imagej_metadata matches the track coordinates
+                # (typically µm).
+                try:
+                    xres = tif.pages[0].tags["XResolution"].value
+                    spacing = xres[1] / xres[0]  # unit/pixel
+                except (KeyError, ZeroDivisionError, TypeError):
+                    pass
 
     # Normalise to (T, H, W, C). Common input shapes:
     #   (H, W)            -> single frame, single channel
