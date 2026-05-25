@@ -12,9 +12,11 @@ from trajan.trainer import run
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="configs/cnn_embed.yaml")
+    parser.add_argument("--resume", default=None, metavar="CKPT",
+                        help="path to a checkpoint to resume training from")
     args = parser.parse_args()
 
     with open(args.config) as f:
         cfg = yaml.safe_load(f)
 
-    run(cfg)
+    run(cfg, resume_from=args.resume)

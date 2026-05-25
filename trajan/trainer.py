@@ -97,7 +97,7 @@ def build_run_id() -> str:
     return datetime.now().strftime("%Y%m%d_%H%M%S")
 
 
-def run(cfg: dict, trial=None):
+def run(cfg: dict, trial=None, resume_from: str | None = None):
     """Train a model from a config dictionary.
 
     Parameters
@@ -479,9 +479,9 @@ def run(cfg: dict, trial=None):
         enable_progress_bar=trial is None,
     )
     if val_loader is not None:
-        trainer.fit(model, train_loader, val_loader)
+        trainer.fit(model, train_loader, val_loader, ckpt_path=resume_from)
     else:
-        trainer.fit(model, train_loader)
+        trainer.fit(model, train_loader, ckpt_path=resume_from)
 
     metrics_csv = Path(trainer.logger.log_dir) / "metrics.csv"
     if metrics_csv.exists():

@@ -28,8 +28,10 @@ from torch_geometric.data import Batch, Data
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import deeplay as dl
+import torch.nn as nn
+from trajan.custom_models.classifier import VideoGraphClassifier
 from trajan.custom_models.cnn import load_single_crop_cnn_from_checkpoint
-from trajan.custom_models.magik import MagikMPM
+from trajan.custom_models.magik import MagikMPM, ImageGraphConv
 from trajan.graph import PositionGraphFromTrajectories, VelocityGraphFromTrajectories
 
 # Re-use helpers from spt_viewer (load_video, load_tracks, normalise_frame)
@@ -61,7 +63,7 @@ class ParticlePredictor:
     """Wraps a trained CNN-embed model for single-particle inference."""
 
     def __init__(self, cnn_model, gnn_model, graph_builder, node_features,
-                 velocity_std, frame_rate, label_order):
+                 velocity_std, frame_rate, label_order, model_mode="cnn_embed"):
         self.cnn_model     = cnn_model
         self.gnn_model     = gnn_model
         self.graph_builder = graph_builder
@@ -69,6 +71,7 @@ class ParticlePredictor:
         self.velocity_std  = velocity_std
         self.frame_rate    = frame_rate
         self.label_order   = label_order
+        self.model_mode    = model_mode
 
     @classmethod
     def load(cls, ckpt_path: str) -> "ParticlePredictor":
@@ -78,10 +81,15 @@ class ParticlePredictor:
         with open(run_dir / "config.yaml") as f:
             cfg = yaml.safe_load(f)
 
+        data_mode     = cfg["data"]["mode"]
         node_features = cfg["graph"]["node_features"]
         frame_rate    = float(cfg["data"]["frame_rate"])
         max_frame_gap = int(cfg["graph"]["max_frame_gap"])
         label_order   = cfg["data"]["label_order"]
+        enc_dim       = cfg["model"]["encoder_dimension"]
+        n_blocks      = cfg["model"]["num_blocks"]
+        n_classes     = cfg["model"]["num_classes"]
+        n_graph_feat  = 1 if node_features == "velocity" else 2
 
         if node_features == "position":
             graph_builder = PositionGraphFromTrajectories(
@@ -89,39 +97,65 @@ class ParticlePredictor:
             )
             velocity_std = 1.0
         else:
+            if "max_velocity_diff" not in cfg["graph"]:
+                print("WARNING: config missing velocity_std / max_velocity_diff — "
+                      "re-train with an updated trainer to save these values. "
+                      "Falling back to defaults (predictions may be inaccurate).")
             graph_builder = VelocityGraphFromTrajectories(
-                float(cfg["graph"]["max_velocity_diff"]), max_frame_gap, frame_rate
+                float(cfg["graph"].get("max_velocity_diff", 8.5)), max_frame_gap, frame_rate
             )
-            velocity_std = float(cfg["graph"]["velocity_std"])
-
-        cnn_model = load_single_crop_cnn_from_checkpoint(cfg["graph"]["cnn_embed"]["checkpoint"])
-
-        n_graph_feat = 1 if node_features == "velocity" else 2
-        enc_dim   = cfg["model"]["encoder_dimension"]
-        n_blocks  = cfg["model"]["num_blocks"]
-        n_classes = cfg["model"]["num_classes"]
-
-        inner = MagikMPM(
-            [enc_dim] * n_blocks,
-            out_features=n_classes,
-            out_activation=torch.nn.Softmax(dim=1),
-        )
-        inner.head.configure(in_features=enc_dim + n_graph_feat, out_features=n_classes)
-
-        gnn_model = dl.CategoricalClassifier(
-            model=inner,
-            optimizer=dl.Adam(lr=float(cfg["training"]["lr"]),
-                              weight_decay=float(cfg["training"]["weight_decay"])),
-            loss=torch.nn.CrossEntropyLoss(),
-            num_classes=n_classes,
-        ).build()
+            velocity_std = float(cfg["graph"].get("velocity_std", 1.0))
 
         state = torch.load(str(ckpt_path), map_location="cpu")["state_dict"]
-        gnn_model.load_state_dict(state)
-        gnn_model.eval()
 
-        return cls(cnn_model, gnn_model, graph_builder, node_features,
-                   velocity_std, frame_rate, label_order)
+        if data_mode == "cnn_embed":
+            cnn_model = load_single_crop_cnn_from_checkpoint(cfg["graph"]["cnn_embed"]["checkpoint"])
+
+            inner = MagikMPM(
+                [enc_dim] * n_blocks,
+                out_features=n_classes,
+                out_activation=torch.nn.Softmax(dim=1),
+            )
+            inner.head.configure(in_features=enc_dim + n_graph_feat, out_features=n_classes)
+
+            gnn_model = dl.CategoricalClassifier(
+                model=inner,
+                optimizer=dl.Adam(lr=float(cfg["training"]["lr"]),
+                                  weight_decay=float(cfg["training"]["weight_decay"])),
+                loss=torch.nn.CrossEntropyLoss(),
+                num_classes=n_classes,
+            ).build()
+            gnn_model.load_state_dict(state)
+            gnn_model.eval()
+
+            return cls(cnn_model, gnn_model, graph_builder, node_features,
+                       velocity_std, frame_rate, label_order, model_mode="cnn_embed")
+
+        else:  # "video" — end-to-end model (CNN + GNN jointly trained)
+            cnn_cfg     = cfg["model"].get("cnn", {})
+            inner_model = ImageGraphConv(
+                [enc_dim] * n_blocks,
+                out_features=n_classes,
+                out_activation=nn.Softmax(dim=1),
+                cnn_channels=cnn_cfg.get("channels", [8, 16, 32]),
+                kernel_size=cnn_cfg.get("kernel_size", 3),
+                fusion=cnn_cfg.get("fusion", "add"),
+            )
+            inner_model.head.configure(in_features=enc_dim + n_graph_feat, out_features=n_classes)
+            inner_model = inner_model.create()
+
+            e2e_model = VideoGraphClassifier(
+                model=inner_model,
+                optimizer=dl.Adam(lr=float(cfg["training"]["lr"]),
+                                  weight_decay=float(cfg["training"]["weight_decay"])),
+                loss=nn.CrossEntropyLoss(),
+                num_classes=n_classes,
+            ).build()
+            e2e_model.load_state_dict(state)
+            e2e_model.eval()
+
+            return cls(None, e2e_model, graph_builder, node_features,
+                       velocity_std, frame_rate, label_order, model_mode="e2e")
 
     # ------------------------------------------------------------------
     # Crop helpers
@@ -167,7 +201,7 @@ class ParticlePredictor:
     # Graph building
     # ------------------------------------------------------------------
 
-    def _build_velocity_graph(self, frames, xs, ys, cnn_emb: torch.Tensor) -> Data:
+    def _build_velocity_graph(self, frames, xs, ys, cnn_emb: torch.Tensor | None = None) -> Data:
         vels, vel_frames = [], []
         for i in range(1, len(frames)):
             dt = max((frames[i] - frames[i - 1]) / self.frame_rate, 1e-6)
@@ -194,7 +228,10 @@ class ParticlePredictor:
             persist = torch.zeros(1).squeeze()
         graph.graph_features = persist.unsqueeze(0).unsqueeze(0)
 
-        graph.x = torch.cat([graph.x / self.velocity_std, cnn_emb], dim=1)
+        if cnn_emb is not None:
+            graph.x = torch.cat([graph.x / self.velocity_std, cnn_emb], dim=1)
+        else:
+            graph.x = graph.x / self.velocity_std
         return graph
 
     def _build_position_graph(self, frames, xs, ys, cnn_emb: torch.Tensor) -> Data:
@@ -238,7 +275,7 @@ class ParticlePredictor:
         particles : dict
             pid -> list of (frame, x, y)
         """
-        graphs, pids = [], []
+        graphs, pids, imgs_list = [], [], []
         for pid, dets in particles.items():
             frames = [d[0] for d in dets]
             xs     = [d[1] for d in dets]
@@ -249,15 +286,24 @@ class ParticlePredictor:
                          for f, x, y in zip(frames, xs, ys)]
             crops = self._normalize_crops(torch.stack(crop_list))
 
-            with torch.no_grad():
-                emb = self.cnn_model.embed(crops)
-
-            if self.node_features == "velocity":
-                if N < 2:
-                    continue
-                graph = self._build_velocity_graph(frames, xs, ys, emb[1:])
-            else:
-                graph = self._build_position_graph(frames, xs, ys, emb)
+            if self.model_mode == "e2e":
+                if self.node_features == "velocity":
+                    if N < 2:
+                        continue
+                    graph = self._build_velocity_graph(frames, xs, ys)
+                    imgs_list.append(crops[1:])  # one crop per velocity node
+                else:
+                    graph = self._build_position_graph(frames, xs, ys, None)
+                    imgs_list.append(crops)
+            else:  # cnn_embed
+                with torch.no_grad():
+                    emb = self.cnn_model.embed(crops)
+                if self.node_features == "velocity":
+                    if N < 2:
+                        continue
+                    graph = self._build_velocity_graph(frames, xs, ys, emb[1:])
+                else:
+                    graph = self._build_position_graph(frames, xs, ys, emb)
 
             graphs.append(graph)
             pids.append(pid)
@@ -267,7 +313,11 @@ class ParticlePredictor:
 
         batch = Batch.from_data_list(graphs)
         with torch.no_grad():
-            logits = self.gnn_model(batch)
+            if self.model_mode == "e2e":
+                all_imgs = torch.cat(imgs_list, dim=0)
+                logits = self.gnn_model(batch, all_imgs)
+            else:
+                logits = self.gnn_model(batch)
 
         pred_indices = torch.argmax(logits, dim=1).tolist()
         return {pid: self.label_order[idx] for pid, idx in zip(pids, pred_indices)}
@@ -552,7 +602,8 @@ class SPTPredictor(tk.Tk):
             self._reset_prediction_state()
             self._update_file_label(model=Path(path).parent.name)
             self._set_status(
-                f"Model loaded — {self.predictor.node_features} features — "
+                f"Model loaded [{self.predictor.model_mode}] — "
+                f"{self.predictor.node_features} features — "
                 f"classes: {', '.join(self.predictor.label_order)}"
             )
             self._refresh_frame()
