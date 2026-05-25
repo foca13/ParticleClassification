@@ -1,11 +1,11 @@
 [project]
 name = "trajan"
 version = "0.1.0"
-description = "Particle type classification from tracking data using graph neural networks"
+description = "Particle type classification from single-particle tracking data using CNNs and graph neural networks"
 requires-python = ">=3.10"
 
 dependencies = [
-    # Core torch stack — versions must be mutually compatible on macOS x86_64
+    # Core torch stack — versions must be mutually compatible
     "torch==2.2.2",
     "torchvision==0.17.2",
     "torch-geometric==2.7.0",
@@ -18,22 +18,29 @@ dependencies = [
     "pandas==2.3.3",
     "scikit-learn==1.8.0",
     "trackpy==0.6.4",
+    "joblib==1.5.3",
 
-    # Graph and vision
+    # Graph and visualisation
     "networkx==3.6.1",
     "opencv-python==4.11.0.86",
+    "matplotlib==3.10.1",
+    "seaborn==0.13.2",
+
+    # Image and video
+    "pillow==12.1.1",
     "tifffile==2026.3.3",
 
-    # Visualisation
-    "matplotlib==3.10.1",
-    "seaborn==0.13.2"
-
-    # Particle tracking
-    "andi-datasets",
-    "deeplay",
-    "deeptrack",
+    # Experiment management
     "optuna==4.8.0",
+    "pyyaml==6.0.3",
     "tqdm",
+
+    # Model library
+    "deeplay==0.1.2",
+
+   # Particle tracking
+    "andi-datasets",
+    "deeptrack",
 ]
 
 [project.optional-dependencies]
@@ -41,7 +48,6 @@ notebooks = [
     "ipykernel==6.29.5",
     "ipywidgets==8.1.6",
     "jupyter-client==8.8.0",
-    "joblib==1.5.3",
 ]
 
 [tool.setuptools.packages.find]
