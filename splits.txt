@@ -1,0 +1,88 @@
+final test splits:
+1 - late endosome: 2, 5, 9, 11 / golgi: 22 / postgolgi: 24, 26, 29
+2 - late endosome: 0, 3, 6, 16 / golgi: 23 / postgolgi: 27, 32
+3 - late endosome: 0, 4, 9, 10 / golgi: 18, 20, 21 / postgolgi: 24, 28, 29
+4 - late endosome: 1, 13, 14 / golgi: 18, 19, 21 / postgolgi: 31
+5 - late endosome: 2, 4, 6, 12 / golgi: 17, 19, 20 / postgolgi: 26, 28, 30
+6 - late endosome: 3, 5, 7, 15 / golgi: 17, 20, 21 / postgolgi: 25, 30, 33
+7 - late endosome: 8, 11, 14 / golgi: 19, 23 / postgolgi: 28, 31
+8 - late endosome: 1, 10, 15 / golgi: 18, 22 / postgolgi: 24, 32
+
+late endosome splits:
+0, 3, 6, 16 -> total test tracks: 90, total test len: 15175
+0, 4, 9, 10 -> total test tracks: 134, total test len: 11026
+2, 5, 9, 11 -> total test tracks: 75, total test len: 14163
+2, 4, 6, 12 -> total test tracks: 33, total test len: 2360
+3, 5, 7, 15 -> total test tracks: 31, total test len: 5688
+1, 13, 14 -> total test tracks: 52, total test len: 7797
+8, 11, 14 -> total test tracks: 
+1, 10, 15 -> total test tracks: 
+total endosome tracks: 354
+total endosome len: 47881
+
+golgi splits:
+22 -> total test tracks: 46, total test len: 7348
+23 -> total test tracks: 34, total test len: 4902
+18, 19, 21 -> total test tracks: 14, total test len: 1514
+17, 20, 21 -> total test tracks: 11, total test len: 1314
+17, 19, 20 -> total test tracks: 12, total test len: 1200
+18, 20, 21 -> total test tracks: 15, total test len: 1600
+total golgi tracks: 103
+total golgi len: 14664
+
+postgolgi splits:
+31 -> total test tracks: 53, total test len: 8896
+24, 26, 29 -> total test tracks: 16, total test len: 1766
+24, 28, 29 -> total test tracks: 15, total test len: 1309
+25, 30, 33 -> total test tracks: 14, total test len: 1251
+26, 28, 30 -> total test tracks: 7, total test len: 655
+27, 32 -> total test tracks: 35, total test len: 4800
+total postgolgi tracks: 120
+total postgolgi len: 16574
+
+
+late_endosome
+label 0, dir /10: 7 tracks, average length: 100.00, total length: 700
+label 1, dir /12: 1 tracks, average length: 64.00, total length: 64
+label 2, dir /14: 3 tracks, average length: 89.33, total length: 268
+label 3, dir /19: 1 tracks, average length: 100.00, total length: 100
+label 4, dir /2: 1 tracks, average length: 100.00, total length: 100
+label 5, dir /21: 3 tracks, average length: 99.67, total length: 299
+label 6, dir /5: 1 tracks, average length: 96.00, total length: 96
+label 7, dir /7: 3 tracks, average length: 84.67, total length: 254
+label 8, dir /9: 2 tracks, average length: 100.00, total length: 200
+label 9, dir /New_tracks/1: 37 tracks, average length: 175.86, total length: 6507
+label 10, dir /New_tracks/2: 89 tracks, average length: 41.79, total length: 3719
+label 11, dir /New_tracks/3: 32 tracks, average length: 221.53, total length: 7089
+label 12, dir /New_tracks/4: 28 tracks, average length: 67.71, total length: 1896
+label 13, dir /New_tracks/5: 24 tracks, average length: 213.96, total length: 5135
+label 14, dir /New_tracks/6: 27 tracks, average length: 96.22, total length: 2598
+label 15, dir /New_tracks/7: 14 tracks, average length: 326.93, total length: 4577
+label 16, dir /New_tracks/8: 81 tracks, average length: 176.28, total length: 14279
+total particle length: 47881
+total particle tracks: 354
+
+golgi
+label 17, dir /17: 5 tracks, average length: 100.00, total length: 500
+label 18, dir /18: 8 tracks, average length: 100.00, total length: 800
+label 19, dir /23: 3 tracks, average length: 100.00, total length: 300
+label 20, dir /8: 4 tracks, average length: 100.00, total length: 400
+label 21, dir /New_tracks/2: 3 tracks, average length: 138.00, total length: 414
+label 22, dir /New_tracks/3: 46 tracks, average length: 159.74, total length: 7348
+label 23, dir /New_tracks/6: 34 tracks, average length: 144.18, total length: 4902
+total particle length: 14664
+total particle tracks: 103
+
+postgolgitoendosome
+label 24, dir /32: 9 tracks, average length: 80.22, total length: 722
+label 25, dir /33: 11 tracks, average length: 59.36, total length: 653
+label 26, dir /36: 3 tracks, average length: 87.00, total length: 261
+label 27, dir /38: 2 tracks, average length: 95.00, total length: 190
+label 28, dir /40: 2 tracks, average length: 98.00, total length: 196
+label 29, dir /46: 4 tracks, average length: 97.75, total length: 391
+label 30, dir /50: 2 tracks, average length: 99.00, total length: 198
+label 31, dir /51: 53 tracks, average length: 167.85, total length: 8896
+label 32, dir /New_tracks/1: 33 tracks, average length: 139.70, total length: 4610
+label 33, dir /New_tracks/2: 1 tracks, average length: 400.00, total length: 400
+total particle length: 16517
+total particle tracks: 120
