@@ -37,7 +37,7 @@ from spt_viewer import load_video, load_tracks, normalise_frame, HAND_CURSOR
 
 # Prediction thresholds
 MIN_FRAMES    = 20   # minimum accumulated frames before first prediction
-PRED_INTERVAL = 10   # re-predict every N frames
+PRED_INTERVAL = 20   # re-predict every N frames
 
 # Crop extraction
 CROP_SIZE          = 20    # pixels (CNN input)

@@ -29,7 +29,7 @@ class GraphEpochEvalCallback(L.Callback):
         total_loss, correct, total_n = 0.0, 0, 0
         with torch.no_grad():
             for batch in self.loader:
-                if self.training_mode == "video":
+                if self.training_mode in ("video", "late_fusion"):
                     graph, imgs = batch
                     y_hat = pl_module(graph, imgs)
                     y = graph.y
@@ -57,7 +57,8 @@ def evaluate(model, val_loader, display_labels, mode="graph"):
     display_labels : list[str]
         Class names in the order used by the model's output logits.
     mode : str
-        ``"graph"`` for trajectory-only model, ``"video"`` for image+graph model.
+        ``"graph"`` for trajectory-only model, ``"video"`` or ``"late_fusion"``
+        for image+graph models.
 
     Returns
     -------
@@ -68,7 +69,7 @@ def evaluate(model, val_loader, display_labels, mode="graph"):
     truth, preds = [], []
     with torch.no_grad():
         for batch in val_loader:
-            if mode == "video":
+            if mode in ("video", "late_fusion"):
                 graph, imgs = batch
                 y_pred = torch.argmax(model(graph, imgs), dim=1)
                 truth.append(graph.y)
@@ -130,7 +131,7 @@ def evaluate_full_trajectories(model, val_dataset, display_labels, training_mode
             processed = val_dataset._process_subgraph(graph.clone())
             batch = Batch.from_data_list([processed])
 
-            if training_mode == "video":
+            if training_mode in ("video", "late_fusion"):
                 imgs = val_dataset.crops[graph.crop_idx]
                 imgs = _normalize_imgs(imgs)
                 y_hat = model(batch, imgs)

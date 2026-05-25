@@ -17,6 +17,7 @@ from torchvision.transforms import Compose
 
 from trajan.custom_models.classifier import VideoGraphClassifier
 from trajan.custom_models.cnn import load_single_crop_cnn_from_checkpoint
+from trajan.custom_models.late_fusion import LateFusionMPM
 from trajan.custom_models.magik import MagikMPM, ImageGraphConv
 from trajan.data import TracksDataFrame
 from trajan.dataset import VelocityGraphDataset, PositionGraphDataset, CnnEmbedGraphDataset
@@ -131,7 +132,7 @@ def run(cfg: dict, trial=None):
     frame_rate = cfg["data"]["frame_rate"]
     training_mode = cfg["data"].get("mode", "graph")
 
-    if training_mode in ("video", "cnn_embed"):
+    if training_mode in ("video", "cnn_embed", "late_fusion"):
         data, crops = TracksDataFrame.load_npz(cfg["data"]["video_path"])
         data.frame_rate = frame_rate
     elif cfg["data"].get("video_path"):
@@ -188,10 +189,13 @@ def run(cfg: dict, trial=None):
         graph_builder = PositionGraphFromTrajectories.from_tracks(
             train_data, max_frame_gap
         )
+        cfg["graph"]["connectivity_radius"] = float(graph_builder.connectivity_radius)
     else:
         graph_builder, velocity_std = VelocityGraphFromTrajectories.from_tracks(
             train_data, max_frame_gap, frame_rate=frame_rate
         )
+        cfg["graph"]["velocity_std"] = float(velocity_std)
+        cfg["graph"]["max_velocity_diff"] = float(graph_builder.max_velocity_diff)
 
     train_graphs = graph_builder(train_data, target_column="type", split_tracks=True, label_order=display_labels)
     val_graphs = graph_builder(val_data, target_column="type", split_tracks=True, label_order=display_labels) if val_data is not None else []
@@ -200,7 +204,7 @@ def run(cfg: dict, trial=None):
     # Datasets
     # -------------------------------------------------------------------------
     _rot, _flip = RandomRotation(), RandomFlip()
-    if training_mode == "video":
+    if training_mode in ("video", "late_fusion"):
         def transform(graph, imgs=None):
             graph, imgs = _rot(graph, imgs)
             graph, imgs = _flip(graph, imgs)
@@ -233,7 +237,7 @@ def run(cfg: dict, trial=None):
             velocity_std=velocity_std,
         ) if val_graphs else None
     else:
-        crops_arg = crops if training_mode == "video" else None
+        crops_arg = crops if training_mode in ("video", "late_fusion") else None
 
         if node_features == "position":
             train_dataset = PositionGraphDataset(
@@ -284,11 +288,11 @@ def run(cfg: dict, trial=None):
         test_dataset = None
 
     example_graph = train_dataset[0]
-    if training_mode == "video":
+    if training_mode in ("video", "late_fusion"):
         example_graph = example_graph[0]
     num_extra_features = example_graph.graph_features.shape[-1]
 
-    if training_mode == "video":
+    if training_mode in ("video", "late_fusion"):
         train_loader = torch.utils.data.DataLoader(
             train_dataset, batch_size=cfg["training"]["batch_size"],
             shuffle=True, collate_fn=_collate_video,
@@ -308,7 +312,7 @@ def run(cfg: dict, trial=None):
         ) if val_dataset is not None else None
 
     if test_dataset is not None:
-        if training_mode == "video":
+        if training_mode in ("video", "late_fusion"):
             test_loader = torch.utils.data.DataLoader(
                 test_dataset, batch_size=cfg["training"]["val_batch_size"],
                 collate_fn=_collate_video,
@@ -348,6 +352,35 @@ def run(cfg: dict, trial=None):
         if pretrained_ckpt:
             pretrained_cnn = load_single_crop_cnn_from_checkpoint(pretrained_ckpt)
             inner_model.convs.load_state_dict(pretrained_cnn.backbone.state_dict())
+            print(f"  Loaded pretrained CNN backbone from: {pretrained_ckpt}")
+
+        loss_fn = nn.CrossEntropyLoss()
+        model = VideoGraphClassifier(
+            model=inner_model,
+            optimizer=dl.Adam(lr=_lr, weight_decay=_wd),
+            loss=loss_fn,
+            num_classes=num_classes,
+        ).build()
+    elif training_mode == "late_fusion":
+        cnn_cfg = cfg["model"].get("cnn", {})
+        inner_model = LateFusionMPM(
+            [encoder_dimension] * num_blocks,
+            out_features=num_classes,
+            out_activation=nn.Softmax(dim=1),
+            cnn_channels=cnn_cfg.get("channels", [16, 32]),
+            kernel_size=cnn_cfg.get("kernel_size", 3),
+        )
+        # head input: g_embed (enc_dim) + c_embed (enc_dim) + graph_features
+        inner_model.head.configure(
+            in_features=encoder_dimension * 2 + num_extra_features,
+            out_features=num_classes,
+        )
+        inner_model = inner_model.create()
+
+        pretrained_ckpt = cnn_cfg.get("pretrained_checkpoint")
+        if pretrained_ckpt:
+            pretrained_cnn = load_single_crop_cnn_from_checkpoint(pretrained_ckpt)
+            inner_model.cnn_convs.load_state_dict(pretrained_cnn.backbone.state_dict())
             print(f"  Loaded pretrained CNN backbone from: {pretrained_ckpt}")
 
         loss_fn = nn.CrossEntropyLoss()
@@ -462,7 +495,7 @@ def run(cfg: dict, trial=None):
     with open(run_dir / "config.yaml", "w") as f:
         yaml.dump(cfg, f, Dumper=_InlineListDumper, default_flow_style=False, sort_keys=False)
 
-    model_cls = VideoGraphClassifier if training_mode == "video" else dl.CategoricalClassifier
+    model_cls = VideoGraphClassifier if training_mode in ("video", "late_fusion") else dl.CategoricalClassifier
     if best_model_cfg == "last":
         best_model = model
     elif checkpoint_cb.best_model_path:
