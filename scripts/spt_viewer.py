@@ -204,11 +204,12 @@ class SPTViewer(tk.Tk):
         self.video: np.ndarray | None = None
         self.tracks: list = []
         self._dets_by_frame: dict[int, list[tuple[float, float]]] = {}
-        self.spacing: float = 1.0
+        self.spacing: float = SPACING
         self.frame_idx: int = 0
         self.playing: bool = False
         self._play_thread: threading.Thread | None = None
         self._photo: ImageTk.PhotoImage | None = None
+        self._updating_rect: bool = False
 
         self._build_ui()
 
@@ -298,15 +299,26 @@ class SPTViewer(tk.Tk):
         ttk.Spinbox(ctrl, from_=1, to=60, textvariable=self._fps_var,
                     width=4, font=self.option_add).grid(row=0, column=5, padx=4)
 
-        # Rectangle size
+        # Rectangle size — px
         tk.Label(ctrl, text="Rect px", bg="#1e1e1e", fg="#9F9F9F",
                  font=self.option_add).grid(row=0, column=6, padx=(16, 2))
-        self._rect_var = tk.IntVar(value=18)
-        rect_spin = ttk.Spinbox(ctrl, from_=1, to=100, textvariable=self._rect_var,
+        self._rect_var = tk.IntVar(value=20)
+        rect_spin = ttk.Spinbox(ctrl, from_=1, to=500, textvariable=self._rect_var,
                                 width=4, font=self.option_add,
-                                command=self._refresh_frame)
+                                command=self._on_rect_px_changed)
         rect_spin.grid(row=0, column=7, padx=4)
-        rect_spin.bind("<Return>", lambda e: self._refresh_frame())
+        rect_spin.bind("<Return>", lambda e: self._on_rect_px_changed())
+
+        # Rectangle size — µm
+        tk.Label(ctrl, text="Rect µm", bg="#1e1e1e", fg="#9F9F9F",
+                 font=self.option_add).grid(row=0, column=8, padx=(8, 2))
+        self._rect_um_var = tk.DoubleVar(value=round(20 * SPACING, 2))
+        rect_um_spin = ttk.Spinbox(ctrl, from_=0.01, to=50.0, increment=0.1,
+                                   format="%.2f", textvariable=self._rect_um_var,
+                                   width=6, font=self.option_add,
+                                   command=self._on_rect_um_changed)
+        rect_um_spin.grid(row=0, column=9, padx=4)
+        rect_um_spin.bind("<Return>", lambda e: self._on_rect_um_changed())
 
         # Status bar
         self._status = tk.Label(self, text="Load a .tif and an XML file to begin.",
@@ -362,7 +374,9 @@ class SPTViewer(tk.Tk):
             self._frame_slider.configure(to=n_frames - 1)
             self._frame_var.set(0)
             self.frame_idx = 0
-            self._spacing_label.config(text=f"spacing: {self.spacing:.4f}")
+            self._spacing_label.config(text=f"spacing: {self.spacing:.4f} µm/px")
+            # Resync µm display to current px value using new spacing.
+            self._rect_um_var.set(round(self._rect_var.get() * self.spacing, 2))
 
             # Clear any previously loaded tracks — they belong to the old video.
             self.tracks = []
@@ -461,6 +475,35 @@ class SPTViewer(tk.Tk):
         self._canvas.create_image(0, 0, anchor="nw", image=photo)
 
     def _on_frame_slide(self, val):
+        self._refresh_frame()
+
+    def _on_rect_px_changed(self, *_):
+        if self._updating_rect:
+            return
+        self._updating_rect = True
+        try:
+            px = max(1, int(self._rect_var.get()))
+            self._rect_var.set(px)
+            self._rect_um_var.set(round(px * self.spacing, 2))
+        except (tk.TclError, ValueError):
+            pass
+        finally:
+            self._updating_rect = False
+        self._refresh_frame()
+
+    def _on_rect_um_changed(self, *_):
+        if self._updating_rect:
+            return
+        self._updating_rect = True
+        try:
+            um = float(self._rect_um_var.get())
+            px = max(1, round(um / self.spacing))
+            self._rect_var.set(px)
+            self._rect_um_var.set(round(um, 2))
+        except (tk.TclError, ValueError, ZeroDivisionError):
+            pass
+        finally:
+            self._updating_rect = False
         self._refresh_frame()
 
     # ------------------------------------------------------------------
