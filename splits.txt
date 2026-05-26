@@ -80,13 +80,13 @@ total particle tracks: 103
 postgolgitoendosome
 label 24, dir /32: 9 tracks, average length: 80.22, total length: 722
 label 25, dir /33: 11 tracks, average length: 59.36, total length: 653
-label 26, dir /36: 3 tracks, average length: 87.00, total length: 261
-label 27, dir /38: 2 tracks, average length: 95.00, total length: 190
-label 28, dir /40: 2 tracks, average length: 98.00, total length: 196
-label 29, dir /46: 4 tracks, average length: 97.75, total length: 391
-label 30, dir /50: 2 tracks, average length: 99.00, total length: 198
-label 31, dir /51: 53 tracks, average length: 167.85, total length: 8896
-label 32, dir /New_tracks/1: 33 tracks, average length: 139.70, total length: 4610
-label 33, dir /New_tracks/2: 1 tracks, average length: 400.00, total length: 400
+label 26, dir /38: 3 tracks, average length: 87.00, total length: 261
+label 27, dir /40: 2 tracks, average length: 95.00, total length: 190
+label 28, dir /46: 2 tracks, average length: 98.00, total length: 196
+label 29, dir /50: 4 tracks, average length: 97.75, total length: 391
+label 30, dir /51: 2 tracks, average length: 99.00, total length: 198
+label 31, dir /New_tracks/1: 53 tracks, average length: 167.85, total length: 8896
+label 32, dir /New_tracks/2: 33 tracks, average length: 139.70, total length: 4610
+label 33, dir /New_tracks/3: 1 tracks, average length: 400.00, total length: 400
 total particle length: 16517
 total particle tracks: 120
