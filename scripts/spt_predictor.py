@@ -12,17 +12,14 @@ Usage
     python scripts/spt_predictor.py
 """
 import sys
-import threading
-import time
 import tkinter as tk
-import xml.etree.ElementTree as ET
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox
 
 import numpy as np
 import torch
 import yaml
-from PIL import Image, ImageDraw, ImageTk
+from PIL import Image
 from torch_geometric.data import Batch, Data
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -34,8 +31,7 @@ from trajan.custom_models.cnn import load_single_crop_cnn_from_checkpoint
 from trajan.custom_models.magik import MagikMPM, ImageGraphConv
 from trajan.graph import PositionGraphFromTrajectories, VelocityGraphFromTrajectories
 
-# Re-use helpers from spt_viewer (load_video, load_tracks, normalise_frame)
-from spt_viewer import load_video, load_tracks, normalise_frame, HAND_CURSOR, SPACING
+from spt_viewer import SPTBase, _filter_macos_button_warnings
 
 # Prediction thresholds
 MIN_FRAMES    = 20   # minimum accumulated frames before first prediction
@@ -46,11 +42,16 @@ CROP_SIZE          = 20    # pixels (CNN input)
 PHYSICAL_CROP_HALF = 0.36  # µm — half of the 0.72 µm crop used during training
 CHANNEL            = 0     # which channel to use
 
-# Class colours
+# Class colours and display names
 CLASS_COLORS = {
     "late_endosome":       (220,  60,  60),
     "golgi":               ( 60, 200,  80),
     "postgolgitoendosome": ( 80, 120, 220),
+}
+CLASS_DISPLAY = {
+    "late_endosome":       "late endosome",
+    "golgi":               "golgi",
+    "postgolgitoendosome": "postgolgi→endo",
 }
 UNLABELED_COLOR = (170, 170, 170)
 
@@ -291,7 +292,7 @@ class ParticlePredictor:
                     if N < 2:
                         continue
                     graph = self._build_velocity_graph(frames, xs, ys)
-                    imgs_list.append(crops[1:])  # one crop per velocity node
+                    imgs_list.append(crops[1:])
                 else:
                     graph = self._build_position_graph(frames, xs, ys, None)
                     imgs_list.append(crops)
@@ -324,282 +325,82 @@ class ParticlePredictor:
 
 
 # ---------------------------------------------------------------------------
-# Rendering
+# Predictor application
 # ---------------------------------------------------------------------------
 
-def build_frame_image(
-    frame: np.ndarray,
-    dets_by_frame: dict,
-    particle_label: dict,
-    frame_idx: int,
-    spacing: float,
-    rect_half: int,
-    canvas_w: int,
-    canvas_h: int,
-) -> ImageTk.PhotoImage:
-    img_h, img_w, n_channels = frame.shape
-    gap     = 4 if n_channels > 1 else 0
-    total_w = img_w * n_channels + gap * (n_channels - 1)
-    scale   = min(canvas_w / total_w, canvas_h / img_h)
-    panel_w = int(img_w * scale)
-    panel_h = int(img_h * scale)
-    disp_w  = panel_w * n_channels + gap * (n_channels - 1)
-
-    composite = Image.new("RGB", (disp_w, panel_h), (20, 20, 20))
-    for c in range(n_channels):
-        chan_img = Image.fromarray(normalise_frame(frame[..., c])).convert("RGB")
-        chan_img = chan_img.resize((panel_w, panel_h), Image.NEAREST)
-        draw    = ImageDraw.Draw(chan_img)
-        r       = int(rect_half * scale)
-        line_w  = max(1, int(scale))
-
-        for x, y, pid in dets_by_frame.get(frame_idx, []):
-            px    = int((x / spacing) * scale)
-            py    = int((y / spacing) * scale)
-            lbl   = particle_label.get(pid)
-            color = CLASS_COLORS.get(lbl, UNLABELED_COLOR) if lbl else UNLABELED_COLOR
-            draw.rectangle([px - r, py - r, px + r, py + r], outline=color, width=line_w)
-
-        composite.paste(chan_img, (c * (panel_w + gap), 0))
-
-    padded   = Image.new("RGB", (canvas_w, canvas_h), (20, 20, 20))
-    offset_x = (canvas_w - disp_w) // 2
-    offset_y = (canvas_h - panel_h) // 2
-    padded.paste(composite, (offset_x, offset_y))
-    return ImageTk.PhotoImage(padded)
-
-
-# ---------------------------------------------------------------------------
-# Main application
-# ---------------------------------------------------------------------------
-
-class SPTPredictor(tk.Tk):
+class SPTPredictor(SPTBase):
     """SPT viewer with real-time CNN-embed particle classification."""
 
-    CANVAS_W = 800
-    CANVAS_H = 600
+    _TITLE          = "SPT Predictor"
+    _STATUS_INITIAL = "Load a .tif, XML and model to begin."
+    _FILE_PARTS     = {"tif": "", "xml": "", "model": ""}
 
     def __init__(self):
+        # Initialise predictor-specific state before _build_ui runs in super().__init__
+        self.predictor:           ParticlePredictor | None = None
+        self._particle_total:     dict[int, int]           = {}
+        self._particle_dets:      dict[int, list]          = {}
+        self._particle_label:     dict[int, str | None]    = {}
+        self._particle_last_pred: dict[int, int]           = {}
         super().__init__()
-        self.title("SPT Predictor")
-        self.resizable(False, False)
-        self.configure(bg="#141414")
-
-        # Loaded data
-        self.video: np.ndarray | None = None
-        self.tracks: list = []
-        self.spacing: float = SPACING
-        self.predictor: ParticlePredictor | None = None
-        self._updating_rect: bool = False
-
-        # Detection index: frame -> [(x, y, pid), ...]
-        self._dets_by_frame: dict[int, list] = {}
-        # Total detection count per particle (from XML)
-        self._particle_total: dict[int, int] = {}
-
-        # Prediction state
-        self._particle_dets:      dict[int, list]      = {}
-        self._particle_label:     dict[int, str | None] = {}
-        self._particle_last_pred: dict[int, int]        = {}
-
-        # Playback
-        self.frame_idx: int = 0
-        self.playing: bool = False
-        self._play_thread: threading.Thread | None = None
-        self._photo: ImageTk.PhotoImage | None = None
-
-        self._build_ui()
 
     # ------------------------------------------------------------------
-    # UI construction  (matches spt_viewer layout and style)
+    # UI hooks
     # ------------------------------------------------------------------
 
-    def _build_ui(self):
-        # Top bar — file loading
-        top = tk.Frame(self, bg="#1e1e1e", pady=6)
-        top.pack(fill="x", padx=0, pady=0)
-
-        self.option_add("*Font", ("Courier", 14))
-
-        self._make_button(top, "Load .tif",  self._load_video).pack(side="left", padx=(10, 4))
-        self._make_button(top, "Load XML",   self._load_xml  ).pack(side="left", padx=4)
+    def _add_extra_top_buttons(self, top):
         self._make_button(top, "Load Model", self._load_model).pack(side="left", padx=4)
 
-        self._file_label = tk.Label(top, text="No files loaded",
-                                    bg="#1e1e1e", fg="#e0e0e0",
-                                    font=self.option_add)
-        self._file_label.pack(side="left", padx=12)
-
-        self._spacing_label = tk.Label(top, text="spacing: —",
-                                       bg="#1e1e1e", fg="#888",
-                                       font=self.option_add)
-        self._spacing_label.pack(side="right", padx=10)
-
-        self._particles_label = tk.Label(top, text="particles: —",
-                                         bg="#1e1e1e", fg="#888",
-                                         font=self.option_add)
-        self._particles_label.pack(side="right", padx=10)
-
-        # Legend + counter strip
+    def _build_extra_strips(self):
         legend = tk.Frame(self, bg="#1a1a1a", pady=3)
         legend.pack(fill="x")
 
+        # Left: class legend squares
         for lbl, (r, g, b) in CLASS_COLORS.items():
-            short = lbl.replace("postgolgitoendosome", "post→endo")
-            tk.Label(legend, text=f"■ {short}",
+            tk.Label(legend, text=f"■ {CLASS_DISPLAY[lbl]}",
                      bg="#1a1a1a", fg=f"#{r:02x}{g:02x}{b:02x}",
                      font=self.option_add).pack(side="left", padx=(10, 0))
-
         tk.Label(legend, text="■ unclassified",
                  bg="#1a1a1a", fg="#aaaaaa",
                  font=self.option_add).pack(side="left", padx=(10, 0))
 
-        self._counter_label = tk.Label(legend, text="",
-                                       bg="#1a1a1a", fg="#cccccc",
-                                       font=self.option_add, anchor="e")
-        self._counter_label.pack(side="right", padx=10)
+        # Right: per-class counters, each in its class color
+        counter_frame = tk.Frame(legend, bg="#1a1a1a")
+        counter_frame.pack(side="right", padx=10)
 
-        # Canvas
-        self._canvas = tk.Canvas(self, width=self.CANVAS_W, height=self.CANVAS_H,
-                                 bg="#141414", highlightthickness=0)
-        self._canvas.pack(padx=0, pady=0)
+        self._counter_labels: dict[str, tk.Label] = {}
+        self._counter_labels["total"] = tk.Label(
+            counter_frame, text="", bg="#1a1a1a", fg="#cccccc", font=self.option_add)
+        self._counter_labels["total"].pack(side="left", padx=(0, 8))
 
-        # Controls bar
-        ctrl = tk.Frame(self, bg="#1e1e1e", pady=8)
-        ctrl.pack(fill="x")
+        for lbl, (r, g, b) in CLASS_COLORS.items():
+            self._counter_labels[lbl] = tk.Label(
+                counter_frame, text="", bg="#1a1a1a",
+                fg=f"#{r:02x}{g:02x}{b:02x}", font=self.option_add)
+            self._counter_labels[lbl].pack(side="left", padx=(0, 8))
 
-        tk.Label(ctrl, text="Frame", bg="#1e1e1e", fg="#9F9F9F",
-                 font=self.option_add).grid(row=0, column=0, padx=(12, 4))
-
-        self._frame_var    = tk.IntVar(value=0)
-        self._frame_slider = ttk.Scale(ctrl, from_=0, to=0, orient="horizontal",
-                                       variable=self._frame_var, length=340,
-                                       command=self._on_frame_slide)
-        self._frame_slider.grid(row=0, column=1, padx=4)
-
-        self._frame_label = tk.Label(ctrl, text="0 / 0", bg="#1e1e1e", fg="#ccc",
-                                     font=self.option_add, width=8)
-        self._frame_label.grid(row=0, column=2, padx=4)
-
-        self._play_btn = tk.Button(ctrl, text="▶ Play", command=self._toggle_play,
-                                   bg="#2d2d2d", fg="#000000", relief="flat",
-                                   padx=12, pady=3, cursor="hand2",
-                                   activebackground="#3a3a3a", font=self.option_add)
-        self._play_btn.grid(row=0, column=3, padx=(16, 4))
-
-        tk.Label(ctrl, text="FPS", bg="#1e1e1e", fg="#9F9F9F",
-                 font=self.option_add).grid(row=0, column=4, padx=(12, 2))
-        self._fps_var = tk.IntVar(value=10)
-        ttk.Spinbox(ctrl, from_=1, to=60, textvariable=self._fps_var,
-                    width=4, font=self.option_add).grid(row=0, column=5, padx=4)
-
-        tk.Label(ctrl, text="Rect px", bg="#1e1e1e", fg="#9F9F9F",
-                 font=self.option_add).grid(row=0, column=6, padx=(16, 2))
-        self._rect_var = tk.IntVar(value=20)
-        rect_spin = ttk.Spinbox(ctrl, from_=1, to=500, textvariable=self._rect_var,
-                                width=4, font=self.option_add,
-                                command=self._on_rect_px_changed)
-        rect_spin.grid(row=0, column=7, padx=4)
-        rect_spin.bind("<Return>", lambda e: self._on_rect_px_changed())
-
-        tk.Label(ctrl, text="Rect µm", bg="#1e1e1e", fg="#9F9F9F",
-                 font=self.option_add).grid(row=0, column=8, padx=(8, 2))
-        self._rect_um_var = tk.DoubleVar(value=round(20 * SPACING, 2))
-        rect_um_spin = ttk.Spinbox(ctrl, from_=0.01, to=50.0, increment=0.1,
-                                   format="%.2f", textvariable=self._rect_um_var,
-                                   width=6, font=self.option_add,
-                                   command=self._on_rect_um_changed)
-        rect_um_spin.grid(row=0, column=9, padx=4)
-        rect_um_spin.bind("<Return>", lambda e: self._on_rect_um_changed())
-
-        # Status bar
-        self._status = tk.Label(self, text="Load a .tif, XML and model to begin.",
-                                bg="#0e0e0e", fg="#555", font=self.option_add,
-                                anchor="w", padx=10)
-        self._status.pack(fill="x", side="bottom")
-
-        self._style_ttk()
-
-    def _style_ttk(self):
-        style = ttk.Style(self)
-        style.theme_use("clam")
-        style.configure("TScale", background="#1e1e1e", troughcolor="#2d2d2d",
-                        slidercolor="#555")
-        style.configure("TSpinbox", fieldbackground="#2d2d2d", background="#2d2d2d",
-                        foreground="#e0e0e0", arrowcolor="#888",
-                        bordercolor="#333", lightcolor="#333")
-
-    def _make_button(self, parent, text, command):
-        btn = tk.Button(
-            parent,
-            text=text,
-            command=command,
-            bg="#2a2a2a",
-            fg="#030303",
-            relief="flat",
-            padx=16,
-            pady=8,
-            font=self.option_add,
-            cursor=HAND_CURSOR,
-            activebackground="#444444",
-            activeforeground="#ffffff",
-            borderwidth=0,
-        )
-        btn.bind("<Enter>", lambda e: btn.config(bg="#3a3a3a"))
-        btn.bind("<Leave>", lambda e: btn.config(bg="#2a2a2a"))
-        return btn
+        self._counter_labels["none"] = tk.Label(
+            counter_frame, text="", bg="#1a1a1a", fg="#aaaaaa", font=self.option_add)
+        self._counter_labels["none"].pack(side="left")
 
     # ------------------------------------------------------------------
-    # File loading
+    # File loading hooks
     # ------------------------------------------------------------------
 
-    def _load_video(self):
-        path = filedialog.askopenfilename(
-            title="Select .tif video",
-            filetypes=[("TIFF files", "*.tif *.tiff"), ("All files", "*.*")],
-        )
-        if not path:
-            return
-        try:
-            self._set_status(f"Loading {Path(path).name}…")
-            self.video, self.spacing = load_video(path)
-            n = len(self.video)
-            self._frame_slider.configure(to=n - 1)
-            self._frame_var.set(0)
-            self.frame_idx = 0
-            self._spacing_label.config(text=f"spacing: {self.spacing:.4f} µm/px")
-            self._rect_um_var.set(round(self._rect_var.get() * self.spacing, 2))
-            self.tracks = []
-            self._dets_by_frame = {}
-            self._reset_prediction_state()
-            self._update_file_label(tif=Path(path).name)
-            n_channels = self.video.shape[-1]
-            ch_str = f", {n_channels} ch" if n_channels > 1 else ""
-            self._set_status(
-                f"Loaded {Path(path).name} — {n} frames, "
-                f"{self.video.shape[1]}×{self.video.shape[2]} px{ch_str}"
-            )
-            self._refresh_frame()
-        except Exception as e:
-            messagebox.showerror("Error loading video", str(e))
+    def _on_video_loaded(self, path: str):
+        self._reset_prediction_state()
+        super()._on_video_loaded(path)  # handles ask-XML checkbox
 
-    def _load_xml(self):
-        path = filedialog.askopenfilename(
-            title="Select XML track file",
-            filetypes=[("XML files", "*.xml"), ("All files", "*.*")],
-        )
-        if not path:
-            return
-        try:
-            self.tracks = load_tracks(path)
-            self._index_tracks()
-            self._reset_prediction_state()
-            self._particles_label.config(text=f"particles: {len(self.tracks)}")
-            self._update_file_label(xml=Path(path).name)
-            self._set_status(f"Loaded {Path(path).name} — {len(self.tracks)} tracks")
-            self._refresh_frame()
-        except Exception as e:
-            messagebox.showerror("Error loading XML", str(e))
+    def _on_xml_loaded(self):
+        self._reset_prediction_state()
+
+    def _index_tracks(self):
+        self._dets_by_frame  = {}
+        self._particle_total = {}
+        for pid, trajectory in enumerate(self.tracks):
+            self._particle_total[pid] = len(trajectory)
+            for t, x, y in trajectory:
+                self._dets_by_frame.setdefault(int(t), []).append((x, y, pid))
 
     def _load_model(self):
         path = filedialog.askopenfilename(
@@ -622,27 +423,28 @@ class SPTPredictor(tk.Tk):
         except Exception as e:
             messagebox.showerror("Error loading model", str(e))
 
-    def _index_tracks(self):
-        self._dets_by_frame  = {}
-        self._particle_total = {}
-        for pid, trajectory in enumerate(self.tracks):
-            self._particle_total[pid] = len(trajectory)
-            for t, x, y in trajectory:
-                self._dets_by_frame.setdefault(int(t), []).append((x, y, pid))
-
     def _reset_prediction_state(self):
         self._particle_dets      = {}
         self._particle_label     = {}
         self._particle_last_pred = {}
 
-    def _update_file_label(self, tif=None, xml=None, model=None):
-        parts = getattr(self, "_file_parts", {"tif": "", "xml": "", "model": ""})
-        self._file_parts = parts
-        if tif   is not None: parts["tif"]   = tif
-        if xml   is not None: parts["xml"]   = xml
-        if model is not None: parts["model"] = model
-        label = " | ".join(f"{k}: {v}" for k, v in parts.items() if v)
-        self._file_label.config(text=label or "No files loaded", fg="#aaa")
+    # ------------------------------------------------------------------
+    # Rendering hooks
+    # ------------------------------------------------------------------
+
+    def _on_frame_slide(self, val):
+        if int(float(val)) < self.frame_idx:
+            self._reset_prediction_state()
+        self._refresh_frame()
+
+    def _before_refresh(self, frame_idx: int):
+        self._run_predictions(frame_idx)
+        self._update_counter(frame_idx)
+
+    def _get_box_color(self, pid) -> tuple:
+        lbl = self._particle_label.get(pid)
+        return CLASS_COLORS.get(lbl, UNLABELED_COLOR) if lbl else UNLABELED_COLOR
+
 
     # ------------------------------------------------------------------
     # Prediction
@@ -681,13 +483,18 @@ class SPTPredictor(tk.Tk):
 
     def _update_counter(self, frame_idx: int):
         if not self.predictor:
-            self._counter_label.config(text="")
+            for w in self._counter_labels.values():
+                w.config(text="")
             return
 
         present = {pid for _, _, pid in self._dets_by_frame.get(frame_idx, [])}
         total   = len(present)
+
         if total == 0:
-            self._counter_label.config(text="0 particles")
+            self._counter_labels["total"].config(text="0 particles")
+            for key, w in self._counter_labels.items():
+                if key != "total":
+                    w.config(text="")
             return
 
         counts = {lbl: 0 for lbl in self.predictor.label_order}
@@ -699,131 +506,21 @@ class SPTPredictor(tk.Tk):
             else:
                 counts["none"] += 1
 
-        parts = [f"{total} total"]
+        self._counter_labels["total"].config(text=f"{total} total")
         for lbl in self.predictor.label_order:
-            n     = counts[lbl]
-            short = lbl.replace("postgolgitoendosome", "post→endo")
-            parts.append(f"{short} {n}/{total} ({100*n/total:.0f}%)")
+            n       = counts[lbl]
+            display = CLASS_DISPLAY.get(lbl, lbl)
+            w       = self._counter_labels.get(lbl)
+            if w:
+                w.config(text=f"{display} {n}/{total} ({100*n/total:.0f}%)")
         n_none = counts["none"]
-        parts.append(f"none {n_none}/{total} ({100*n_none/total:.0f}%)")
-        self._counter_label.config(text="   ".join(parts))
-
-    # ------------------------------------------------------------------
-    # Rendering
-    # ------------------------------------------------------------------
-
-    def _refresh_frame(self, *_):
-        if self.video is None:
-            return
-        n = len(self.video)
-        self.frame_idx = max(0, min(int(self._frame_var.get()), n - 1))
-        self._frame_label.config(text=f"{self.frame_idx} / {n - 1}")
-
-        self._run_predictions(self.frame_idx)
-        self._update_counter(self.frame_idx)
-
-        photo = build_frame_image(
-            frame=self.video[self.frame_idx],
-            dets_by_frame=self._dets_by_frame,
-            particle_label=self._particle_label,
-            frame_idx=self.frame_idx,
-            spacing=self.spacing,
-            rect_half=self._rect_var.get(),
-            canvas_w=self.CANVAS_W,
-            canvas_h=self.CANVAS_H,
-        )
-        self._photo = photo
-        self._canvas.delete("all")
-        self._canvas.create_image(0, 0, anchor="nw", image=photo)
-
-    def _on_rect_px_changed(self, *_):
-        if self._updating_rect:
-            return
-        self._updating_rect = True
-        try:
-            px = max(1, int(self._rect_var.get()))
-            self._rect_var.set(px)
-            self._rect_um_var.set(round(px * self.spacing, 2))
-        except (tk.TclError, ValueError):
-            pass
-        finally:
-            self._updating_rect = False
-        self._refresh_frame()
-
-    def _on_rect_um_changed(self, *_):
-        if self._updating_rect:
-            return
-        self._updating_rect = True
-        try:
-            um = float(self._rect_um_var.get())
-            px = max(1, round(um / self.spacing))
-            self._rect_var.set(px)
-            self._rect_um_var.set(round(um, 2))
-        except (tk.TclError, ValueError, ZeroDivisionError):
-            pass
-        finally:
-            self._updating_rect = False
-        self._refresh_frame()
-
-    def _on_frame_slide(self, val):
-        new_idx = int(float(val))
-        if new_idx < self.frame_idx:
-            self._reset_prediction_state()
-        self._refresh_frame()
-
-    # ------------------------------------------------------------------
-    # Playback
-    # ------------------------------------------------------------------
-
-    def _toggle_play(self):
-        if self.playing:
-            self.playing = False
-            self._play_btn.config(text="▶ Play")
-        else:
-            self.playing = True
-            self._play_btn.config(text="⏸ Pause")
-            self._play_thread = threading.Thread(target=self._play_loop, daemon=True)
-            self._play_thread.start()
-
-    def _play_loop(self):
-        while self.playing:
-            if self.video is None:
-                break
-            next_frame = (self.frame_idx + 1) % len(self.video)
-            self._frame_var.set(next_frame)
-            self.after(0, self._refresh_frame)
-            fps = max(1, self._fps_var.get())
-            time.sleep(1.0 / fps)
-        self.playing = False
-        self.after(0, lambda: self._play_btn.config(text="▶ Play"))
-
-    # ------------------------------------------------------------------
-    # Status
-    # ------------------------------------------------------------------
-
-    def _set_status(self, msg: str):
-        self._status.config(text=msg)
-        self.update_idletasks()
+        self._counter_labels["none"].config(
+            text=f"none {n_none}/{total} ({100*n_none/total:.0f}%)")
 
 
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
-
-def _filter_macos_button_warnings():
-    import os, re
-    pattern = re.compile(r"Expected min height of view.*NSButton")
-    read_fd, write_fd = os.pipe()
-    real_stderr_fd = os.dup(2)
-    os.dup2(write_fd, 2)
-    os.close(write_fd)
-    def _pump():
-        with os.fdopen(read_fd, "rb") as r, os.fdopen(real_stderr_fd, "wb") as w:
-            for line in r:
-                if not pattern.search(line.decode("utf-8", errors="replace")):
-                    w.write(line); w.flush()
-    threading.Thread(target=_pump, daemon=True).start()
-
 
 if __name__ == "__main__":
     if sys.platform == "darwin":
