@@ -352,36 +352,24 @@ class SPTPredictor(SPTBase):
         self._make_button(top, "Load Model", self._load_model).pack(side="left", padx=4)
 
     def _build_extra_strips(self):
-        legend = tk.Frame(self, bg="#1a1a1a", pady=3)
-        legend.pack(fill="x")
+        strip = tk.Frame(self, bg="#1a1a1a", pady=3)
+        strip.pack(fill="x")
 
-        # Left: class legend squares
-        for lbl, (r, g, b) in CLASS_COLORS.items():
-            tk.Label(legend, text=f"■ {CLASS_DISPLAY[lbl]}",
-                     bg="#1a1a1a", fg=f"#{r:02x}{g:02x}{b:02x}",
-                     font=self.option_add).pack(side="left", padx=(10, 0))
-        tk.Label(legend, text="■ unclassified",
-                 bg="#1a1a1a", fg="#aaaaaa",
-                 font=self.option_add).pack(side="left", padx=(10, 0))
-
-        # Right: per-class counters, each in its class color
-        counter_frame = tk.Frame(legend, bg="#1a1a1a")
-        counter_frame.pack(side="right", padx=10)
+        # Inner frame centred in the strip
+        inner = tk.Frame(strip, bg="#1a1a1a")
+        inner.pack(anchor="center")
 
         self._counter_labels: dict[str, tk.Label] = {}
-        self._counter_labels["total"] = tk.Label(
-            counter_frame, text="", bg="#1a1a1a", fg="#cccccc", font=self.option_add)
-        self._counter_labels["total"].pack(side="left", padx=(0, 8))
 
         for lbl, (r, g, b) in CLASS_COLORS.items():
             self._counter_labels[lbl] = tk.Label(
-                counter_frame, text="", bg="#1a1a1a",
+                inner, text="", bg="#1a1a1a",
                 fg=f"#{r:02x}{g:02x}{b:02x}", font=self.option_add)
-            self._counter_labels[lbl].pack(side="left", padx=(0, 8))
+            self._counter_labels[lbl].pack(side="left", padx=(10, 0))
 
         self._counter_labels["none"] = tk.Label(
-            counter_frame, text="", bg="#1a1a1a", fg="#aaaaaa", font=self.option_add)
-        self._counter_labels["none"].pack(side="left")
+            inner, text="", bg="#1a1a1a", fg="#aaaaaa", font=self.option_add)
+        self._counter_labels["none"].pack(side="left", padx=(10, 0))
 
     # ------------------------------------------------------------------
     # File loading hooks
@@ -445,7 +433,6 @@ class SPTPredictor(SPTBase):
         lbl = self._particle_label.get(pid)
         return CLASS_COLORS.get(lbl, UNLABELED_COLOR) if lbl else UNLABELED_COLOR
 
-
     # ------------------------------------------------------------------
     # Prediction
     # ------------------------------------------------------------------
@@ -491,10 +478,8 @@ class SPTPredictor(SPTBase):
         total   = len(present)
 
         if total == 0:
-            self._counter_labels["total"].config(text="0 particles")
-            for key, w in self._counter_labels.items():
-                if key != "total":
-                    w.config(text="")
+            for w in self._counter_labels.values():
+                w.config(text="")
             return
 
         counts = {lbl: 0 for lbl in self.predictor.label_order}
@@ -506,16 +491,15 @@ class SPTPredictor(SPTBase):
             else:
                 counts["none"] += 1
 
-        self._counter_labels["total"].config(text=f"{total} total")
         for lbl in self.predictor.label_order:
             n       = counts[lbl]
             display = CLASS_DISPLAY.get(lbl, lbl)
             w       = self._counter_labels.get(lbl)
             if w:
-                w.config(text=f"{display} {n}/{total} ({100*n/total:.0f}%)")
+                w.config(text=f"■ {display} {n}/{total} ({100*n/total:.0f}%)")
         n_none = counts["none"]
         self._counter_labels["none"].config(
-            text=f"none {n_none}/{total} ({100*n_none/total:.0f}%)")
+            text=f"■ unclassified {n_none}/{total} ({100*n_none/total:.0f}%)")
 
 
 # ---------------------------------------------------------------------------
