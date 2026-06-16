@@ -24,7 +24,8 @@ from PIL import Image, ImageDraw, ImageTk
 from trajan.data import parse_particle_tree
 
 HAND_CURSOR = "pointinghand" if sys.platform == "darwin" else "hand2"
-SPACING = 0.01
+DEFAULT_RECT_UM = 0.8
+SPACING = DEFAULT_RECT_UM / 20  # gives 20 px default bounding box
 
 
 # ---------------------------------------------------------------------------
@@ -285,7 +286,7 @@ class SPTBase(tk.Tk):
 
         tk.Label(ctrl, text="Rect px", bg="#1e1e1e", fg="#9F9F9F",
                  font=self.option_add).grid(row=0, column=6, padx=(16, 2))
-        self._rect_var = tk.IntVar(value=20)
+        self._rect_var = tk.IntVar(value=max(1, round(DEFAULT_RECT_UM / SPACING)))
         rect_spin = ttk.Spinbox(ctrl, from_=1, to=500, textvariable=self._rect_var,
                                 width=4, font=self.option_add,
                                 command=self._on_rect_px_changed)
@@ -294,7 +295,7 @@ class SPTBase(tk.Tk):
 
         tk.Label(ctrl, text="Rect µm", bg="#1e1e1e", fg="#9F9F9F",
                  font=self.option_add).grid(row=0, column=8, padx=(8, 2))
-        self._rect_um_var = tk.DoubleVar(value=round(20 * SPACING, 2))
+        self._rect_um_var = tk.DoubleVar(value=DEFAULT_RECT_UM)
         rect_um_spin = ttk.Spinbox(ctrl, from_=0.01, to=50.0, increment=0.1,
                                    format="%.2f", textvariable=self._rect_um_var,
                                    width=6, font=self.option_add,
@@ -343,7 +344,8 @@ class SPTBase(tk.Tk):
             self._frame_var.set(0)
             self.frame_idx = 0
             self._spacing_label.config(text=f"spacing: {self.spacing:.4f} µm/px")
-            self._rect_um_var.set(round(self._rect_var.get() * self.spacing, 2))
+            um = self._rect_um_var.get()
+            self._rect_var.set(max(1, round(um / self.spacing)))
             self._update_file_label(tif=Path(path).name)
             n_channels = self.video.shape[-1]
             ch_str = f", {n_channels} ch" if n_channels > 1 else ""
