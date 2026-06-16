@@ -24,7 +24,7 @@ from PIL import Image, ImageDraw, ImageTk
 from trajan.data import parse_particle_tree
 
 HAND_CURSOR = "pointinghand" if sys.platform == "darwin" else "hand2"
-SPACING = 0.036
+SPACING = 0.01
 
 
 # ---------------------------------------------------------------------------
@@ -344,10 +344,7 @@ class SPTBase(tk.Tk):
             self.frame_idx = 0
             self._spacing_label.config(text=f"spacing: {self.spacing:.4f} µm/px")
             self._rect_um_var.set(round(self._rect_var.get() * self.spacing, 2))
-            self.tracks = []
-            self._dets_by_frame = {}
-            self._particles_label.config(text="particles: —")
-            self._update_file_label(tif=Path(path).name, xml="")
+            self._update_file_label(tif=Path(path).name)
             n_channels = self.video.shape[-1]
             ch_str = f", {n_channels} ch" if n_channels > 1 else ""
             self._set_status(
@@ -369,6 +366,12 @@ class SPTBase(tk.Tk):
                 ),
             ):
                 self._load_xml(initial_dir=str(Path(path).parent))
+            # else: user said No — keep existing tracks as-is
+        else:
+            self.tracks = []
+            self._dets_by_frame = {}
+            self._particles_label.config(text="particles: —")
+            self._update_file_label(xml="")
 
     def _load_xml(self, initial_dir: str | None = None):
         kwargs = {
