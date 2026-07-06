@@ -6,11 +6,13 @@ Particles are represented as spatiotemporal graphs where nodes correspond to det
 
 ## Installation
 
-Clone the repository and install in editable mode:
+1. Clone the repository and install in editable mode:
 
 ```bash
 git clone https://github.com/<your-username>/trajan.git
 cd trajan
+conda create -n rocs python=3.12
+conda activate rocs
 pip install -e .
 ```
 
@@ -18,6 +20,22 @@ For notebook support:
 
 ```bash
 pip install -e ".[notebooks]"
+```
+
+2. Install PyTorch separately, choosing the build for your hardware
+   (torch and torchvision are intentionally NOT in pyproject.toml,
+   because the correct build is machine-specific):
+
+   | Hardware | Command |
+   |----------|---------|
+   | NVIDIA Blackwell (RTX 50-series, sm_120) | `pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128` |
+   | NVIDIA older (RTX 20/30/40-series) | `pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124` |
+   | Apple Silicon (M-series) | `pip install torch torchvision` |
+   | Intel Mac / CPU-only | `pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu` |
+
+3. Verify the GPU works:
+```bash
+   python -c "import torch; print(torch.__version__); print(torch.zeros(1).cuda())"
 ```
 
 > **Note:** Always run scripts from the repository root.
