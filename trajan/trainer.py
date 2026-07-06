@@ -114,6 +114,9 @@ def run(cfg: dict, trial=None, resume_from: str | None = None):
     """
     L.seed_everything(cfg["seed"])
 
+    device = "gpu" if torch.cuda.is_available() else "cpu"
+    print(f"CUDA available: {torch.cuda.is_available()} — using accelerator='{device}'")
+
     run_name = build_run_name(cfg)
     run_id = build_run_id()
 
@@ -473,7 +476,7 @@ def run(cfg: dict, trial=None, resume_from: str | None = None):
     # -------------------------------------------------------------------------
     trainer = dl.Trainer(
         max_epochs=cfg["training"]["num_epochs"],
-        accelerator="auto",
+        accelerator=device,
         callbacks=callbacks,
         logger=logger,
         enable_progress_bar=trial is None,

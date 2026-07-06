@@ -2,7 +2,7 @@ seed: 6
 output_dir: "runs/cnn"
 
 data:
-  video_path: "data/cytoplasmic/video_crops/video_crops_20.npz"
+  video_path: "data/cytoplasmic/video_crops/video_crops_0.8_um_20_px.npz"
   frame_rate: 10
   mode: "crop"           # "crop" (one detection per sample) or "trajectory" (one track per sample)
   min_length: 5          # only used in trajectory mode

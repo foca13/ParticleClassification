@@ -29,6 +29,7 @@ Usage
 import argparse
 import subprocess
 import sys
+import torch
 import yaml
 from datetime import datetime
 from pathlib import Path
@@ -377,6 +378,8 @@ def main() -> None:
         help="stop after this model, inclusive (default: last model)",
     )
     args = parser.parse_args()
+
+    print(f"CUDA available: {torch.cuda.is_available()}")
 
     from_model_idx = MODEL_ORDER.index(args.from_model)
     to_model_idx   = MODEL_ORDER.index(args.to_model)

@@ -6,7 +6,7 @@ data:
   path: "data/cytoplasmic/tracks.csv"
   frame_rate: 10
   mode: "video"                           # "graph" (trajectories only) | "video" (live CNN+GNN) | "cnn_embed" (pre-trained CNN embeddings as graph nodes)
-  video_path: "data/cytoplasmic/video_crops/video_crops_20.npz"  # required for mode: video or cnn_embed
+  video_path: "data/cytoplasmic/video_crops/video_crops_0.8_um_20_px.npz"  # required for mode: video or cnn_embed
   test_tracks:                          # held-out test set (excluded from both train and val)
     late_endosome: [17]
     golgi: [23]

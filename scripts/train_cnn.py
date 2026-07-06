@@ -417,6 +417,9 @@ def print_split_summary(train_data, val_data=None, test_data=None) -> None:
 def run(cfg: dict) -> None:
     L.seed_everything(cfg.get("seed", 42))
 
+    device = "gpu" if torch.cuda.is_available() else "cpu"
+    print(f"CUDA available: {torch.cuda.is_available()} — using accelerator='{device}'")
+
     # ------------------------------------------------------------------
     # Data
     # ------------------------------------------------------------------
@@ -570,7 +573,7 @@ def run(cfg: dict) -> None:
     # ------------------------------------------------------------------
     trainer = L.Trainer(
         max_epochs=cfg["training"].get("num_epochs", 50),
-        accelerator="auto",
+        accelerator=device,
         callbacks=callbacks,
         logger=logger,
     )
@@ -641,6 +644,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="configs/cnn.yaml")
     args = parser.parse_args()
+
+    print(f"CUDA available: {torch.cuda.is_available()}")
 
     with open(args.config) as f:
         cfg = yaml.safe_load(f)
