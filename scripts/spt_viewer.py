@@ -363,7 +363,7 @@ class SPTBase(tk.Tk):
             if messagebox.askyesno(
                 title="Load matching tracks?",
                 message=(
-                    "The video has changed. The currently loaded tracks "
+                    "The video has changed. The currently loaded tracks may"
                     "no longer apply.\n\nLoad a new XML track file now?"
                 ),
             ):
